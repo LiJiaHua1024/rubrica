@@ -13177,6 +13177,7 @@ fn layout_table(
     let Blk { left: block_left, column, size, .. } = *blk;
     let mut spacing = Spacing::for_size(size);
     spacing.keep_korean_words = theme.keep_korean_words;
+    spacing.keep_time_ranges = true;
     spacing.punctuation_compression = theme.punctuation_compression;
     let mixed = t.head.iter().chain(t.rows.iter().flatten()).any(|c| c.text.chars().any(cjk_char));
     let leading = (blk.leading.for_mixed(mixed) - 0.2).max(1.25);
@@ -19454,6 +19455,17 @@ mod tests {
         assert!(prose.w >= 130.0, "prose width: {}", prose.w);
         assert!(code.w < 300.0, "code width: {}", code.w);
         assert!(page.wide_regions.is_empty());
+    }
+
+    #[test]
+    fn narrow_table_cells_keep_clock_ranges_together() {
+        let doc = Document::parse("| 时间 | 内容 |\n| --- | --- |\n| 14:00–14:40 自主练习 | 先整理错题并找出没有理解的问题，下次复习时再回看。 |\n");
+        let mut font = FontEngine::new().expect("DirectWrite");
+        let mut math = MathStore::new();
+        let mut diagrams = DiagramStore::new();
+        let mut objects = Objects::new(None, None, &mut math, &mut diagrams);
+        let page = build_ops(&mut font, &Theme::default(), &doc, 400.0, 96.0, &mut objects, None);
+        assert!(page.sel.iter().any(|line| line.chars.iter().collect::<String>().contains("14:00–14:40")));
     }
 
     #[test]

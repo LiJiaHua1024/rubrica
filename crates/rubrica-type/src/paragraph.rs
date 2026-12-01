@@ -97,6 +97,8 @@ pub struct Spacing {
     pub literal_space_runs: bool,
     /// Keep Korean syllables in the same word together; spaces remain breakable.
     pub keep_korean_words: bool,
+    /// Keep a pair of clock times and its range separator on one line.
+    pub keep_time_ranges: bool,
     /// Fraction removed from a full-width punctuation mark's advance, from 0 to 0.5.
     /// The glyph itself keeps its natural outline; only its empty side bearing is
     /// reclaimed, so the next character moves closer without the mark being squeezed.
@@ -130,6 +132,7 @@ impl Spacing {
             mixed: GlueRecipe { base: size * 0.25, stretch: size * 0.125, shrink: size * 0.125 },
             literal_space_runs: false,
             keep_korean_words: false,
+            keep_time_ranges: false,
             punctuation_compression: 0.0,
         }
     }
@@ -815,7 +818,31 @@ fn break_opportunities(text: &str, spacing: &Spacing) -> Vec<(usize, bool)> {
         .filter(|&(at, mandatory)| mandatory || !spacing.keep_korean_words
             || !(text[..at].chars().next_back().is_some_and(hangul)
                 && text[at..].chars().next().is_some_and(hangul)))
+        .filter(|&(at, mandatory)| mandatory || !spacing.keep_time_ranges
+            || !inside_time_range(&text[..at], &text[at..]))
         .collect()
+}
+
+fn inside_time_range(left: &str, right: &str) -> bool {
+    let separator = ['-', '–', '—', '~', '～', '−'];
+    let a = left.trim_end_matches([' ', '\t']);
+    let b = right.trim_start_matches([' ', '\t']);
+    let (before, after) = if let Some(before) = a.strip_suffix(separator) {
+        (before.trim_end_matches([' ', '\t']), b)
+    } else if let Some(after) = b.strip_prefix(separator) {
+        (a, after.trim_start_matches([' ', '\t']))
+    } else {
+        return false;
+    };
+    let Some((hours, minutes)) = before.rsplit_once(':') else { return false };
+    let hour_count = hours.bytes().rev().take_while(u8::is_ascii_digit).count();
+    if !(1..=2).contains(&hour_count) || minutes.len() != 2 || !minutes.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let hour_count = after.bytes().take_while(u8::is_ascii_digit).count();
+    (1..=2).contains(&hour_count) && after.as_bytes().get(hour_count) == Some(&b':')
+        && after.as_bytes().get(hour_count + 1..hour_count + 3).is_some_and(|m| m.iter().all(u8::is_ascii_digit))
+        && !after.as_bytes().get(hour_count + 3).is_some_and(u8::is_ascii_digit)
 }
 
 #[cfg(test)]
