@@ -5533,6 +5533,7 @@ impl View {
                     self.page_transition = None;
                     self.page_starts = reader_page_starts(
                         &self.sel_index,
+                        &self.ops,
                         &self.anchor_tops,
                         self.content_h,
                         self.stack_page_height(),
@@ -8855,6 +8856,7 @@ impl View {
                     self.layout_job = None;
                     self.page_starts = reader_page_starts(
                         &self.sel_index,
+                        &self.ops,
                         &self.anchor_tops,
                         self.content_h,
                         self.stack_page_height(),
@@ -8923,6 +8925,7 @@ impl View {
                     self.content_h = finals.height;
                     self.page_starts = reader_page_starts(
                         &self.sel_index,
+                        &self.ops,
                         &finals.anchor_tops,
                         finals.height,
                         self.stack_page_height(),
@@ -9030,6 +9033,7 @@ impl View {
         self.content_h = page.height;
         self.page_starts = reader_page_starts(
             &page.sel,
+            &page.ops,
             &page.anchor_tops,
             page.height,
             self.stack_page_height(),
@@ -14849,7 +14853,7 @@ fn clip_pdf_line(x0: f32, y0: f32, x1: f32, y1: f32, top: f32, height: f32) -> O
 fn pdf_page_starts(page: &Page, page_height: Pt) -> Vec<Pt> {
     // No overlap: a printed page whose text ran twice would be a fault rather than the
     // courtesy it is on screen.
-    page_stops(&page.sel, &page.anchor_tops, page.height, page_height, 1.0, 0,
+    page_stops(&page_bands(&page.sel, &page.ops), &page.anchor_tops, page.height, page_height, 1.0, 0,
         |top| pdf_continuation_height(page, top, page_height))
         .into_iter()
         .map(|stop| stop.top)
@@ -14883,7 +14887,7 @@ fn pdf_continuation_height(page: &Page, top: Pt, height: Pt) -> Pt {
 pub(crate) struct PageStop {
     /// The top of the first line the page shows, in points.
     pub(crate) top: Pt,
-    /// The lines it shows, as `first..last` into the selection's own lines. A page that
+    /// The layout bands it shows, as `first..last`. A page that
     /// carries an overlap shares its first lines with the page before it, so one line
     /// belongs to two pages rather than to one.
     pub(crate) first: usize,
@@ -14905,18 +14909,31 @@ pub(crate) const PAGE_OVERLAP_LINES: usize = 2;
 /// `Page::sel` is measured in DIPs at the live render target, while the document
 /// heights and heading anchors are points. `scale` is the one conversion between those
 /// two spaces; passing `1.0` keeps the PDF path at its 72dpi coordinate system.
-fn reader_page_starts(sel: &[SelLine], anchors: &[Pt], height: Pt, page_height: Pt, scale: Pt) -> Vec<Pt> {
-    reader_pages(sel, anchors, height, page_height, scale)
+fn reader_page_starts(sel: &[SelLine], ops: &[Op], anchors: &[Pt], height: Pt, page_height: Pt, scale: Pt) -> Vec<Pt> {
+    reader_pages(&page_bands(sel, ops), anchors, height, page_height, scale)
         .into_iter()
         .map(|stop| stop.top)
         .collect()
 }
 
 /// The reader's own pages, with the two lines of overlap a page turn is for.
-pub(crate) fn reader_pages(sel: &[SelLine], anchors: &[Pt], height: Pt, page_height: Pt, scale: Pt)
+pub(crate) fn reader_pages(bands: &[(Pt, Pt)], anchors: &[Pt], height: Pt, page_height: Pt, scale: Pt)
     -> Vec<PageStop>
 {
-    page_stops(sel, anchors, height, page_height, scale, PAGE_OVERLAP_LINES, |_| 0.0)
+    page_stops(bands, anchors, height, page_height, scale, PAGE_OVERLAP_LINES, |_| 0.0)
+}
+
+/// A diagram occupies a vertical band even though it has no selectable text.
+pub(crate) fn page_bands(sel: &[SelLine], ops: &[Op]) -> Vec<(Pt, Pt)> {
+    let mut bands: Vec<_> = sel.iter().map(|line| (line.y, line.y + line.h)).collect();
+    bands.extend(ops.iter().filter_map(|op| match op {
+        Op::Diagram { top, bottom, .. } => Some((*top, *bottom)),
+        _ => None,
+    }));
+    if bands.len() != sel.len() {
+        bands.sort_by(|a, b| a.0.total_cmp(&b.0));
+    }
+    bands
 }
 
 /// Where the pages of a document stand, in points.
@@ -14925,7 +14942,7 @@ pub(crate) fn reader_pages(sel: &[SelLine], anchors: &[Pt], height: Pt, page_hei
 /// `overhead` is what a page spends before its own text -- a repeated table header, the
 /// room a note takes -- measured against the top that page opens at, which is why it is
 /// asked per page rather than once.
-fn page_stops(sel: &[SelLine], anchors: &[Pt], height: Pt, page_height: Pt, scale: Pt,
+fn page_stops(bands: &[(Pt, Pt)], anchors: &[Pt], height: Pt, page_height: Pt, scale: Pt,
     overlap: usize, overhead: impl Fn(Pt) -> Pt) -> Vec<PageStop>
 {
     if !page_height.is_finite() || page_height <= 0.0 || !scale.is_finite() || scale <= 0.0 {
@@ -14935,9 +14952,9 @@ fn page_stops(sel: &[SelLine], anchors: &[Pt], height: Pt, page_height: Pt, scal
     // A line's own two edges in points, which is the space the page starts are in. An
     // index off the end answers with the document's height, so the walk never has to
     // ask whether there is a line there.
-    let top_of = |index: usize| sel.get(index).map_or(height, |line| line.y / scale);
-    let bottom_of = |index: usize| sel.get(index).map_or(height, |line| (line.y + line.h) / scale);
-    if sel.is_empty() {
+    let top_of = |index: usize| bands.get(index).map_or(height, |line| line.0 / scale);
+    let bottom_of = |index: usize| bands.get(index).map_or(height, |line| line.1 / scale);
+    if bands.is_empty() {
         // A page of nothing still pages: the walk is the window's own height, in
         // screens, so a reader of a document with no lines can still turn a page.
         let mut stops = vec![PageStop { top: 0.0, first: 0, last: 0, foot: capacity(0.0) }];
@@ -14958,7 +14975,7 @@ fn page_stops(sel: &[SelLine], anchors: &[Pt], height: Pt, page_height: Pt, scal
         let limit = top + capacity(top);
         // The lines this page can hold whole: the first one that does not fit ends it.
         let mut last = first;
-        while last < sel.len() && bottom_of(last) <= limit + 0.01 {
+        while last < bands.len() && bottom_of(last) <= limit + 0.01 {
             last += 1;
         }
         if last == first {
@@ -14983,13 +15000,13 @@ fn page_stops(sel: &[SelLine], anchors: &[Pt], height: Pt, page_height: Pt, scal
             }
             first += 1;
             top = edge;
-            if first >= sel.len() {
+            if first >= bands.len() {
                 break;
             }
             continue;
         }
         stops.push(PageStop { top, first, last, foot: bottom_of(last - 1) });
-        if last >= sel.len() {
+        if last >= bands.len() {
             break;
         }
         // The next page opens `overlap` lines before the one that did not fit -- and
@@ -16627,7 +16644,7 @@ mod tests {
         }).collect();
         let overhead = |top| if top > 0.0 { 20.0 } else { 0.0 };
         let starts_of = |sel: &[SelLine], height: Pt| -> Vec<Pt> {
-            page_stops(sel, &[], height, 80.0, 1.0, 0, overhead)
+            page_stops(&page_bands(sel, &[]), &[], height, 80.0, 1.0, 0, overhead)
                 .into_iter()
                 .map(|stop| stop.top)
                 .collect()
@@ -16647,11 +16664,34 @@ mod tests {
             let mut image = sel_line("image", y, Join::None);
             image.h = 300.0;
             let tail = sel_line("after", 330.0, Join::Blank);
-            let starts = reader_page_starts(&[image, tail], &[], 360.0, 120.0, 1.0);
+            let starts = reader_page_starts(&[image, tail], &[], &[], 360.0, 120.0, 1.0);
             assert!(starts.windows(2).all(|pair| pair[1] - pair[0] <= 120.01), "{starts:?}");
             for point in [10.0, 129.0, 200.0, 309.0, 340.0] {
                 assert!(starts.iter().any(|top| *top <= point && point < *top + 120.0));
             }
+        }
+    }
+
+    #[test]
+    fn a_tall_diagram_has_pages_for_its_entire_height() {
+        let doc = Document::parse(include_str!("../../../fixtures/mermaid-flow.md"));
+        let mut font = FontEngine::new().expect("DirectWrite");
+        let mut math = MathStore::new();
+        let mut diagrams = DiagramStore::new();
+        let mut objects = Objects::new(None, None, &mut math, &mut diagrams);
+        let page = build_ops(&mut font, &Theme::default(), &doc, 560.0, 96.0, &mut objects, None);
+        let (top, bottom) = page.ops.iter().find_map(|op| match op {
+            Op::Diagram { top, bottom, .. } => Some((*top, *bottom)),
+            _ => None,
+        }).expect("flow diagram");
+        let k = scale_of(96.0);
+        let starts = reader_page_starts(&page.sel, &page.ops, &page.anchor_tops, page.height, 225.0, k);
+        for y in (top.ceil() as u32)..=(bottom.floor() as u32) {
+            assert!(starts.iter().enumerate().any(|(i, start)| {
+                let from = start * k;
+                let end = from + page_content_height_for(&starts, i, k, 300.0);
+                from <= y as f32 && y as f32 <= end + 0.01
+            }), "diagram pixel {y} is outside every page");
         }
     }
 
@@ -17230,7 +17270,7 @@ mod tests {
             capsules_drawn: 0,
         };
         assert_eq!(
-            reader_page_starts(&page.sel, &page.anchor_tops, page.height, 400.0, 2.0),
+            reader_page_starts(&page.sel, &page.ops, &page.anchor_tops, page.height, 400.0, 2.0),
             vec![0.0, 450.0]
         );
     }
@@ -17271,7 +17311,7 @@ mod tests {
             ends: Vec::new(),
         };
         let sel: Vec<SelLine> = (0..20).map(|i| line(i as f32 * 30.0)).collect();
-        let pages = reader_pages(&sel, &[], 600.0, 400.0, 1.0);
+        let pages = reader_pages(&page_bands(&sel, &[]), &[], 600.0, 400.0, 1.0);
         let starts: Vec<Pt> = pages.iter().map(|page| page.top).collect();
         assert_eq!(starts, vec![0.0, 330.0]);
         // Lines 11 and 12 are the last two the first page holds and the first two the
@@ -17317,7 +17357,7 @@ mod tests {
             ends: Vec::new(),
         };
         let sel: Vec<SelLine> = (0..40).map(|i| line(i as f32 * 30.0)).collect();
-        let pages = reader_pages(&sel, &[], 1200.0, 400.0, 1.0);
+        let pages = reader_pages(&page_bands(&sel, &[]), &[], 1200.0, 400.0, 1.0);
         assert_eq!(pages.iter().map(|page| page.first).collect::<Vec<_>>(), [0, 11, 22, 33]);
         assert_eq!(pages.iter().map(|page| page.last).collect::<Vec<_>>(), [13, 24, 35, 40]);
         assert_eq!(
@@ -17348,7 +17388,7 @@ mod tests {
         // A document that fits one page is one page, and it holds all of it.
         let short: Vec<SelLine> = (0..3).map(|i| line(i as f32 * 30.0)).collect();
         assert_eq!(
-            reader_pages(&short, &[], 90.0, 400.0, 1.0),
+            reader_pages(&page_bands(&short, &[]), &[], 90.0, 400.0, 1.0),
             vec![PageStop { top: 0.0, first: 0, last: 3, foot: 90.0 }]
         );
     }
@@ -17371,7 +17411,7 @@ mod tests {
         let sel: Vec<SelLine> = (0..6).map(|i| line(i as f32 * 30.0)).collect();
         // Sixty points of page against thirty point lines: two lines a page, and the two
         // lines of overlap are cut to the one line a turn has to leave room for.
-        let pages = reader_pages(&sel, &[], 200.0, 60.0, 1.0);
+        let pages = reader_pages(&page_bands(&sel, &[]), &[], 200.0, 60.0, 1.0);
         assert_eq!(pages.iter().map(|page| page.first).collect::<Vec<_>>(), [0, 1, 2, 3, 4]);
         assert_eq!(pages.iter().map(|page| page.last).collect::<Vec<_>>(), [2, 3, 4, 5, 6]);
         for pair in pages.windows(2) {
@@ -17785,7 +17825,7 @@ mod tests {
         ];
         for (sel, height) in cases {
             for (page_height, scale) in [(0.0, 1.0), (400.0, 1.0), (f32::NAN, 1.0), (400.0, 0.0)] {
-                let starts = reader_page_starts(sel, &[], height, page_height, scale);
+                let starts = reader_page_starts(sel, &[], &[], height, page_height, scale);
                 assert!(!starts.is_empty(), "{height} at {page_height}/{scale}");
                 assert_eq!(starts[0], 0.0, "{height} at {page_height}/{scale}");
             }

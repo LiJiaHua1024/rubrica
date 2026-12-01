@@ -968,7 +968,8 @@ pub fn report(source: &str, path: Option<&str>, o: &Options) -> Result<()> {
     // is judged by are all of them arithmetic: a stop on a line's own top, no page
     // ending on half a line, and two lines carried over from the page before.
     if let Some(page_height) = page_stops {
-        let pages = crate::view::reader_pages(&page.sel, &page.anchor_tops, height, page_height, k);
+        let bands = crate::view::page_bands(&page.sel, &page.ops);
+        let pages = crate::view::reader_pages(&bands, &page.anchor_tops, height, page_height, k);
         println!(
             "page stops  : {} page(s) of {page_height}pt, {} line(s) of overlap",
             pages.len(),
@@ -989,12 +990,12 @@ pub fn report(source: &str, path: Option<&str>, o: &Options) -> Result<()> {
         let opens = pages
             .iter()
             .skip(1)
-            .filter(|stop| page.sel.iter().any(|line| (line.y / k - stop.top).abs() < 0.01))
+            .filter(|stop| bands.iter().any(|line| (line.0 / k - stop.top).abs() < 0.01))
             .count();
         let feet = pages
             .iter()
             .filter(|stop| {
-                page.sel.iter().any(|line| ((line.y + line.h) / k - stop.foot).abs() < 0.01)
+                bands.iter().any(|line| (line.1 / k - stop.foot).abs() < 0.01)
             })
             .count();
         let inside = pages
