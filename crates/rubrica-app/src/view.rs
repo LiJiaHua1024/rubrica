@@ -19240,6 +19240,20 @@ mod tests {
     }
 
     #[test]
+    fn fenced_code_preserves_authored_indentation_in_the_display_list() {
+        let doc = Document::parse("```python\nif example:\n    for item in example:\n        print(item)\n```\n");
+        let mut font = FontEngine::new().expect("DirectWrite");
+        let mut math = MathStore::new();
+        let mut diagrams = DiagramStore::new();
+        let mut objects = Objects::new(None, None, &mut math, &mut diagrams);
+        let page = build_ops(&mut font, &Theme::default(), &doc, 800.0, 96.0, &mut objects, None);
+        assert_eq!(page.sel.len(), 3);
+        let starts: Vec<_> = page.sel.iter().map(|l| l.xs[l.chars.iter().position(|c| !c.is_whitespace()).unwrap()]).collect();
+        assert!(starts[0] < starts[1] && starts[1] < starts[2], "indent starts: {starts:?}");
+        assert!(((starts[1] - starts[0]) - (starts[2] - starts[1])).abs() < 0.01);
+    }
+
+    #[test]
     fn zoomed_chinese_prose_and_quotes_fit_a_narrow_pane() {
         let mut font = FontEngine::new().expect("DirectWrite");
         let mut theme = Theme::default();

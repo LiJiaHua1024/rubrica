@@ -501,7 +501,7 @@ pub fn build(
         // breaks twice and is set as two blank lines.
         let mut forced = false;
         if !slice[..lead].is_empty() {
-            forced = emit_space(&mut p, &mut prev, &slice[..lead], opts);
+            forced = emit_space(&mut p, &mut prev, &slice[..lead], seg.start, opts);
         }
 
         if !core.is_empty() {
@@ -609,7 +609,7 @@ pub fn build(
             // make the next segment insert a word space between the two halves.
             prev = None;
         } else if !trailing.is_empty() {
-            emit_space(&mut p, &mut prev, trailing, opts);
+            emit_space(&mut p, &mut prev, trailing, ws_start, opts);
         }
     }
 
@@ -650,7 +650,7 @@ fn is_stripped(ch: char) -> bool {
 /// box needs no script-recipe glue because this space already separates them.
 /// Returns whether this run ended a line, so that a caller holding the same fact
 /// as a flag does not end it a second time.
-fn emit_space(p: &mut Paragraph, prev: &mut Option<char>, ws: &str, opts: &BuildOptions) -> bool {
+fn emit_space(p: &mut Paragraph, prev: &mut Option<char>, ws: &str, at: usize, opts: &BuildOptions) -> bool {
     // A cut that ends a segment is normally told to be mandatory by UAX #14, and
     // that is what [`build`] acts on; this is the same answer worked out from the
     // run itself, for a caller that hands over a break list without the flag. Every
@@ -676,15 +676,31 @@ fn emit_space(p: &mut Paragraph, prev: &mut Option<char>, ws: &str, opts: &Build
         // One space's recipe, or the run's own length worth of it. Breaking anywhere
         // inside the run is the same either way: glue left at a line's end is trimmed.
         let n = if opts.spacing.literal_space_runs { ws.chars().count() as Pt } else { 1.0 };
-        p.items.push(Item::Glue {
-            base: r.base * n,
-            stretch: r.stretch * n,
-            // Same cap `Item::glue` applies: a gap can close, it cannot eat ink.
-            // A theme that retunes the recipe past the cap would otherwise hand
-            // the solver room that is really its neighbour's glyphs sliding over.
-            shrink: (r.shrink * n).min(r.base * n),
-            breakable: true,
-        });
+        if opts.spacing.literal_space_runs && p.items.last().is_none_or(|item| {
+            matches!(item, Item::Penalty { forced: true, .. })
+        }) {
+            // Authored code indentation survives the line breaker's glue trim.
+            let node = p.nodes.len() as u32;
+            p.nodes.push(Node {
+                text: at..at + ws.len(),
+                style: StyleSpan::resolve(opts.spans, at, opts.style_of),
+                advance: r.base * n,
+                natural: r.base * n,
+                role: Role::of(' '),
+                punctuation: None,
+                ascent: 0.0,
+                descent: 0.0,
+                kind: NodeKind::Text,
+            });
+            p.items.push(Item::Box { node });
+        } else {
+            p.items.push(Item::Glue {
+                base: r.base * n,
+                stretch: r.stretch * n,
+                shrink: (r.shrink * n).min(r.base * n),
+                breakable: true,
+            });
+        }
         false
     };
     *prev = None;
