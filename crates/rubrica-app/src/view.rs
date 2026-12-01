@@ -10276,7 +10276,7 @@ fn layout_block(
     // up by the paragraph's address instead of by hashing the whole of it.
     let _paragraph = font.begin_paragraph(text);
     let typeset_block = if b.kind == BlockKind::Code { typeset_hyphenated } else { rubrica_type::typeset_fitting };
-    let (para, plan) = typeset_block(
+    let (para, mut plan) = typeset_block(
         text,
         &spacing,
         StyleId(base as u16),
@@ -10285,6 +10285,21 @@ fn layout_block(
         &opts,
         font,
     );
+    if mixed && theme.narrow_ragged && !opts.ragged && column < size * (theme.ragged_below_em + 8.0)
+        && plan.lines.iter().any(|line| {
+            !line.is_ragged() && line.stretch > 0.0
+                && (line.target - line.natural) * spacing.cjk_join.stretch / line.stretch > size * 0.16
+                && para.items[line.items.clone()].iter().any(|item| {
+                    matches!(item, Item::Glue { base, stretch, .. } if *base == 0.0 && *stretch == spacing.cjk_join.stretch)
+                })
+        })
+    {
+        // A paragraph with a severely stretched Han line reads more evenly with
+        // its natural spacing. The same preference controls narrow ragged text.
+        opts.ragged = true;
+        opts.tight_box = true;
+        plan = rubrica_type::breaking::break_paragraph(&para, &opts);
+    }
     if plan.lines.is_empty() {
         return y;
     }
@@ -19562,6 +19577,23 @@ mod tests {
         assert_eq!(starts.len(), 4);
         assert!(starts[0] < starts[1]);
         assert!((starts[1] - starts[2]).abs() < 0.1 && (starts[1] - starts[3]).abs() < 0.1);
+    }
+
+    #[test]
+    fn narrow_mixed_prose_keeps_han_spacing_below_the_stretch_limit() {
+        let doc = Document::parse("阅读长篇学习笔记时，经常会在一段中文中夹入 English wording、公式 $v=\\Delta x/\\Delta t$、日期 12/07 和术语 Anki。第一行读完时，视线需要很容易找到下一行的开头。\n");
+        let mut font = FontEngine::new().expect("DirectWrite");
+        let mut math = MathStore::new();
+        let mut diagrams = DiagramStore::new();
+        let mut objects = Objects::new(None, None, &mut math, &mut diagrams);
+        let page = build_ops(&mut font, &Theme::default(), &doc, 400.0, 96.0, &mut objects, None);
+        for line in &page.sel {
+            for (i, pair) in line.chars.windows(2).enumerate() {
+                if pair.iter().all(|&ch| cjk_char(ch) && ch.is_alphabetic()) {
+                    assert!(line.xs[i + 1] - line.ends[i] <= 2.9);
+                }
+            }
+        }
     }
 
     /// A region exists for one reason: ink past the window's right edge. A grid
