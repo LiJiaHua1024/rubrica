@@ -10256,13 +10256,13 @@ fn layout_block(
     opts.tight_box = b.kind == BlockKind::Code;
     opts.hanging_punctuation = theme.hanging_punctuation_em * size;
     let indent_room = (column - size).max(0.0);
-    opts.par_indent = if b.kind == BlockKind::Paragraph && hang == 0.0 {
+    opts.par_indent = if b.kind == BlockKind::Paragraph && hang == 0.0 && size == theme.base {
         (theme.first_line_indent_em * size).min(indent_room)
     } else { 0.0 };
     // Every line but the first stands back by the marker's own width, so the marker
     // hangs in the margin it clears instead of shoving the body along.
     opts.hang_indent = hang.min(indent_room);
-    if b.list.is_some() && opts.hang_indent > 0.0 {
+    if opts.hang_indent > 0.0 {
         if let Some(end) = (text.len() - b.text.len()).checked_sub(1) {
             let marker_width: Pt = spans.iter().take_while(|s| s.range.start < end).map(|span| {
                 let style = &styles[span.style.0 as usize];
@@ -12757,6 +12757,7 @@ impl View {
             } else {
                 y += theme.note_space(false);
             }
+            let inset = if i == 0 { 0.0 } else { hang.min((measure - theme.note_size()).max(0.0)) };
             y = layout_block(
                 font,
                 &ctx,
@@ -12766,8 +12767,8 @@ impl View {
                     text: &p.text,
                     spans: &p.spans,
                     base: p.base,
-                    left: 0.0,
-                    column: measure,
+                    left: inset,
+                    column: measure - inset,
                     table: p.table.as_ref(),
                     diagram: p.diagram,
                     // A note in a panel this narrow is a pointer to the rest of
@@ -12776,7 +12777,7 @@ impl View {
                     hyphenation: Hyphenation::NONE,
                     size: theme.note_body_size(b.kind),
                     leading: leading.clone(),
-                    hang,
+                    hang: if i == 0 { hang } else { 0.0 },
                     actions: &p.actions,
                 },
                 &mut Out {
@@ -16241,6 +16242,7 @@ pub fn build_in_chunks(
                 let (hyphens, hyphen_width) =
                     hyphenation_for(&p, &styles, hyphenator, font, nb.kind == BlockKind::Code);
                 let size = theme.note_body_size(nb.kind);
+                let inset = if i == 0 { 0.0 } else { note_hang.min((column - size).max(0.0)) };
                 y = layout_block(
                     font,
                     &ctx,
@@ -16250,14 +16252,14 @@ pub fn build_in_chunks(
                         text: &p.text,
                         spans: &p.spans,
                         base: p.base,
-                        left,
-                        column,
+                        left: left + inset,
+                        column: column - inset,
                         table: p.table.as_ref(),
                         diagram: p.diagram,
                         hyphenation: Hyphenation { points: &hyphens, width: hyphen_width },
                         size,
                         leading: theme.note_leading(),
-                        hang: note_hang,
+                        hang: if i == 0 { note_hang } else { 0.0 },
                         actions: &p.actions,
                     },
                     &mut Out { ops: &mut ops, hots: &mut hots, sel: &mut sel, hyphens: &mut breaks, wide: &mut wide, table_headers: &mut table_headers, table_spans: &mut table_spans, note_spans: &mut note_spans, math_texts: &mut math_texts, cells: &mut cells, capsules_drawn: &mut capsules_drawn },
@@ -19598,6 +19600,22 @@ mod tests {
         assert_eq!(starts.len(), 4);
         assert!(starts[0] < starts[1]);
         assert!((starts[1] - starts[2]).abs() < 0.1 && (starts[1] - starts[3]).abs() < 0.1);
+    }
+
+    #[test]
+    fn a_footnotes_next_paragraph_aligns_with_its_numbered_text() {
+        let doc = Document::parse("正文引用[^a]。\n\n[^a]: 第一段脚注。\n\n    第二段脚注。\n");
+        let mut font = FontEngine::new().expect("DirectWrite");
+        let mut math = MathStore::new();
+        let mut diagrams = DiagramStore::new();
+        let mut objects = Objects::new(None, None, &mut math, &mut diagrams);
+        let page = build_ops(&mut font, &Theme::default(), &doc, 800.0, 96.0, &mut objects, None);
+        let starts: Vec<_> = page.sel.iter().filter_map(|line| {
+            let index = line.chars.iter().position(|&c| c == '第')?;
+            Some(line.xs[index])
+        }).collect();
+        assert_eq!(starts.len(), 2);
+        assert!((starts[0] - starts[1]).abs() < 0.1 && starts[0] > page.left * scale_of(96.0));
     }
 
     #[test]
