@@ -10261,6 +10261,16 @@ fn layout_block(
     // Every line but the first stands back by the marker's own width, so the marker
     // hangs in the margin it clears instead of shoving the body along.
     opts.hang_indent = hang.min(indent_room);
+    if b.list.is_some() && opts.hang_indent > 0.0 {
+        if let Some(end) = (text.len() - b.text.len()).checked_sub(1) {
+            let marker_width: Pt = spans.iter().take_while(|s| s.range.start < end).map(|span| {
+                let style = &styles[span.style.0 as usize];
+                font.shape_runs(text, span.range.start..span.range.end.min(end), &style.face, style.size, style.tracking)
+                    .iter().map(GlyphRun::width).sum::<Pt>()
+            }).sum();
+            spacing.marker_space = Some((end, (opts.hang_indent - marker_width).max(0.0)));
+        }
+    }
 
     // The paragraph under measurement, opened so that each word's width is looked
     // up by the paragraph's address instead of by hashing the whole of it.
@@ -15775,52 +15785,27 @@ pub fn build_ops(
     }
 }
 
-/// The widest marker at each list depth, over the whole document.
-///
-/// One hanging indent per list level rather than one per item: an ordered list that
-/// runs from `9.` to `10.` still sets every body at the same x, the way a table's
-/// second column would. Which makes this the one value in a layout that a block cannot
-/// answer for itself -- an item set against a marker three hundred blocks later is set
-/// at the wrong x if the widest marker has not been seen yet -- and the reason the page
-/// below cannot simply be prepared a window at a time without asking for this first.
-///
-/// A level's entry is the widest marker at that level anywhere in the document, and it
-/// stays that way: a level is reached once and is never forgotten, whatever shallower
-/// items come after it.
-///
-/// It is asked of the markers, which is the whole of what a prepared block's hanging
-/// indent is: the marker's own width, set in the paragraph style, since a marker's ink
-/// is prose's however the item's own body is set. A document has few distinct markers --
-/// a bullet, a checkbox, a run of numbers -- and each is shaped once and remembered, so
-/// this walks the document's list items and shapes a handful of strings, where asking
-/// the prepared blocks would have had to copy every block's text and intern every one
-/// of its spans before a single one of them could be measured.
-fn level_hangs(
+/// Measure one gutter per list, and carry it to each of that list's blocks.
+fn list_hangs(
     font: &FontEngine,
     theme: &Theme,
     styles: &mut Vec<AppStyle>,
     doc: &Document,
 ) -> Vec<Pt> {
-    let mut hangs: Vec<Pt> = Vec::new();
+    let mut hangs = Vec::<Pt>::new();
+    let mut active = Vec::<Option<usize>>::new();
     let mut measured: HashMap<String, Pt> = HashMap::new();
-    for b in &doc.blocks {
-        let Some(list) = b.list else { continue };
-        let depth = list.depth as usize;
-        // Grown, never shortened. `resize` truncates when it is handed a shorter
-        // length, so asking for it unconditionally dropped the hang of a level the
-        // moment a shallower item came along: an item nested one level deep, followed
-        // by its own list's second item, left the nested level set against nothing.
-        if hangs.len() <= depth {
-            hangs.resize(depth + 1, 0.0);
-        }
-        let marker = marker_for(b);
-        if marker.is_empty() {
-            continue;
-        }
-        let known = measured.get(marker.as_str()).copied();
-        let width = match known {
-            Some(w) => w,
-            None => {
+    let groups: Vec<_> = doc.blocks.iter().map(|b| {
+        if let Some(list) = b.list {
+            let depth = usize::from(list.depth);
+            active.resize(depth + 1, None);
+            if list.first || active[depth].is_none() {
+                active[depth] = Some(hangs.len());
+                hangs.push(0.0);
+            }
+            let group = active[depth].unwrap();
+            let marker = marker_for(b);
+            let width = *measured.entry(marker.clone()).or_insert_with(|| {
                 let (_, w) = marker_spans(
                     font,
                     theme,
@@ -15829,13 +15814,15 @@ fn level_hangs(
                     theme.resolve(BlockKind::Paragraph, InlineStyle::EMPTY),
                     true,
                 );
-                measured.insert(marker.clone(), w);
                 w
-            }
-        };
-        hangs[depth] = hangs[depth].max(width);
-    }
-    hangs
+            });
+            hangs[group] = hangs[group].max(width);
+            Some(group)
+        } else {
+            b.item_depth.and_then(|depth| active.get(usize::from(depth)).copied().flatten())
+        }
+    }).collect();
+    groups.into_iter().map(|group| group.map_or(0.0, |i| hangs[i])).collect()
 }
 
 /// Lay a document out, handing each batch of the display list to `sink` as it is
@@ -15921,7 +15908,7 @@ pub fn build_in_chunks(
     // The one value a block cannot answer for itself, asked before any block is
     // prepared. Everything else a block needs it can intern for itself, which is what
     // lets the page be prepared a window at a time below.
-    let level_hang = level_hangs(font, theme, &mut styles, doc);
+    let list_hang = list_hangs(font, theme, &mut styles, doc);
     // The notes are the exception and are readied whole: they are set at the very end
     // rather than in document order, their markers are the note size rather than the
     // body size, and there are few enough of them that a window of them buys nothing.
@@ -16078,7 +16065,7 @@ pub fn build_in_chunks(
             k,
             wide_limit,
         };
-        for (b, p) in window.iter().zip(&prepared) {
+        for ((b, p), &level) in window.iter().zip(&prepared).zip(&list_hang[start..end]) {
             let base_left = left;
             // Offsets are computed against the block's own text, which already carries
             // the list marker, so they need no shifting.
@@ -16111,7 +16098,6 @@ pub fn build_in_chunks(
             // standing at its level: an item's code fence set at its own, smaller size would
             // start its text a little left of the prose above it.
             let depth = b.item_depth.unwrap_or(0) as Pt;
-            let level = level_hang.get(depth as usize).copied().unwrap_or(0.0);
             let mut left = base_left
                 + b.quote_depth as Pt * theme.quote_indent_em * theme.base
                 + depth * theme.list_indent_em * theme.base
@@ -19555,6 +19541,27 @@ mod tests {
         assert!(gap(3) < gap(2), "sibling items should read as one group");
         assert!((gap(4) - gap(2)).abs() < 0.01, "a new list keeps the block gap");
         assert!(gap(1) < gap(5), "the heading stays close to the text it introduces");
+    }
+
+    #[test]
+    fn each_list_uses_one_text_column_for_first_lines_and_continuations() {
+        let repeated = "这是一段需要换行的复习说明，阅读时希望续行和首行文字对齐。".repeat(2);
+        let doc = Document::parse(&format!("- {repeated}\n\n8. {repeated}\n9. {repeated}\n10. {repeated}\n"));
+        let mut font = FontEngine::new().expect("DirectWrite");
+        let mut math = MathStore::new();
+        let mut diagrams = DiagramStore::new();
+        let mut objects = Objects::new(None, None, &mut math, &mut diagrams);
+        let page = build_ops(&mut font, &Theme::default(), &doc, 540.0, 96.0, &mut objects, None);
+        let mut starts = Vec::new();
+        for (i, line) in page.sel.iter().enumerate().filter(|(_, l)| l.join == Join::Blank) {
+            let body = line.chars.iter().position(|&c| cjk_char(c)).unwrap();
+            let x = line.xs[body];
+            assert!((x - page.sel[i + 1].xs[0]).abs() < 0.1, "first {x}, continuation {}", page.sel[i + 1].xs[0]);
+            starts.push(x);
+        }
+        assert_eq!(starts.len(), 4);
+        assert!(starts[0] < starts[1]);
+        assert!((starts[1] - starts[2]).abs() < 0.1 && (starts[1] - starts[3]).abs() < 0.1);
     }
 
     /// A region exists for one reason: ink past the window's right edge. A grid

@@ -99,6 +99,8 @@ pub struct Spacing {
     pub keep_korean_words: bool,
     /// Keep a pair of clock times and its range separator on one line.
     pub keep_time_ranges: bool,
+    /// Fixed space following a list marker, at its byte offset in the paragraph.
+    pub marker_space: Option<(usize, Pt)>,
     /// Fraction removed from a full-width punctuation mark's advance, from 0 to 0.5.
     /// The glyph itself keeps its natural outline; only its empty side bearing is
     /// reclaimed, so the next character moves closer without the mark being squeezed.
@@ -133,6 +135,7 @@ impl Spacing {
             literal_space_runs: false,
             keep_korean_words: false,
             keep_time_ranges: false,
+            marker_space: None,
             punctuation_compression: 0.0,
         }
     }
@@ -679,7 +682,9 @@ fn emit_space(p: &mut Paragraph, prev: &mut Option<char>, ws: &str, at: usize, o
         // One space's recipe, or the run's own length worth of it. Breaking anywhere
         // inside the run is the same either way: glue left at a line's end is trimmed.
         let n = if opts.spacing.literal_space_runs { ws.chars().count() as Pt } else { 1.0 };
-        if opts.spacing.literal_space_runs && p.items.last().is_none_or(|item| {
+        if let Some((_, width)) = opts.spacing.marker_space.filter(|&(offset, _)| offset == at) {
+            p.items.push(Item::Glue { base: width, stretch: 0.0, shrink: 0.0, breakable: false });
+        } else if opts.spacing.literal_space_runs && p.items.last().is_none_or(|item| {
             matches!(item, Item::Penalty { forced: true, .. })
         }) {
             // Authored code indentation survives the line breaker's glue trim.
