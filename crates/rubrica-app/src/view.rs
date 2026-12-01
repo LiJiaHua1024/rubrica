@@ -7334,9 +7334,10 @@ impl View {
     ///
     /// A page stack has no middle to land on -- a page is shown whole or not at all --
     /// so there the hit's own page is the answer, as it is for a caret.
-    fn scroll_to_hit(&mut self, c: Caret) {
+    fn scroll_to_hit(&mut self, hit: Selection) {
         self.cancel_page_transition();
-        let Some(l) = self.sel_index.get(c.line) else { return };
+        self.reveal_wide_hit(hit);
+        let Some(l) = self.sel_index.get(hit.from.line) else { return };
         let k = scale_of(self.dpi);
         if self.reading_mode == ReadingMode::Stack {
             let index = page_index_at(&self.page_starts, l.y / k);
@@ -7354,6 +7355,27 @@ impl View {
         // Near either end of the document there is no middle to reach, and the clamp is
         // what keeps the hit itself on the page instead of the paper above or below it.
         self.clamp_scroll();
+    }
+
+    fn reveal_wide_hit(&mut self, hit: Selection) {
+        let Some((index, region, x, width)) = selection_rects(&self.sel_index, hit)
+            .into_iter().find_map(|(x, y, width, _)| {
+                self.wide_regions.iter().enumerate().find(|(_, region)| {
+                    region.kind == WideKind::Table && y >= region.y && y < region.y + region.h
+                        && x >= region.x && x < region.x + region.content_w
+                }).map(|(index, region)| (index, region, x, width))
+            }) else { return };
+        let offset = if self.wide_active == Some(index) { self.wide_offset } else { 0.0 };
+        let margin = 8.0_f32.min(region.w * 0.1);
+        let left = region.x + margin;
+        let right = region.x + region.w - margin;
+        let requested = if width > right - left || x - offset < left {
+            x - left
+        } else {
+            offset.max(x + width - right)
+        };
+        self.wide_active = Some(index);
+        self.wide_offset = pan_offset(region.content_w, region.w, requested);
     }
 
     /// Act on the target at this index in [`View::hotspots`].
@@ -9354,8 +9376,8 @@ impl View {
         let top = self.top_line();
         let focus = find_focus(&marks, top);
         if scroll {
-            if let Some(m) = marks.get(focus) {
-                self.scroll_to_hit(m.from);
+            if let Some(&m) = marks.get(focus) {
+                self.scroll_to_hit(m);
             }
         }
         self.find = Some(Find { query: query.to_string(), marks, focus });
@@ -9376,12 +9398,11 @@ impl View {
             return;
         }
         let focus = if back { (f.focus + n - 1) % n } else { (f.focus + 1) % n };
-        let Some(m) = f.marks.get(focus) else { return };
-        let at = m.from;
+        let Some(&m) = f.marks.get(focus) else { return };
         if let Some(f) = self.find.as_mut() {
             f.focus = focus;
         }
-        self.scroll_to_hit(at);
+        self.scroll_to_hit(m);
         self.shape_find_label();
         let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
     }
@@ -16605,6 +16626,20 @@ mod tests {
             (line.y + line.h) / k <= window.0.scroll + view,
             "and its bottom is too -- not under the status bar"
         );
+    }
+
+    #[test]
+    fn search_scrolls_a_wide_table_horizontally_to_the_hit() {
+        let source = "| A | B | C |\n| --- | --- | --- |\n| `secondOrderConstraintCoefficient` | `integratorPrecisionToleranceConstant` | needle |\n";
+        let mut window = ResizeView::new(source);
+        window.resize(400, 500);
+        window.0.relayout();
+        window.0.apply_find("needle", true);
+        let view = &window.0;
+        let hit = view.find.as_ref().unwrap().marks[0];
+        let (x, y, width, _) = selection_rects(&view.sel_index, hit)[0];
+        assert!(x > view.client_w && view.wide_offset > 0.0);
+        assert!(x + view.shift_at(x, y) + width < view.client_w);
     }
 
     /// Dense hits are the case the current one has to survive: with a dozen matches in
