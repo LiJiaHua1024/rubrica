@@ -2888,7 +2888,7 @@ struct Find {
     /// question without one.
     query: String,
     marks: Vec<Selection>,
-    /// Which of them `Enter` last landed on, and the one drawn darker than the rest.
+    /// Which hit `Enter` last landed on, drawn with the heavier rule.
     focus: usize,
 }
 
@@ -5393,27 +5393,22 @@ impl View {
                 self.sel_brush = Some(b);
             }
         }
-        // A hit is a highlighter's yellow rather than a tint of the page's accent. The
-        // accent is the ink the page already gives to links and headings, so a band of it
-        // read as part of the prose -- on a pale page it was nearly the grey of a
-        // selection, and a search has to be louder than that. Yellow is the one colour a
-        // reader has already been taught to read as "this is what you were looking for".
-        //
-        // The band lies over the words and is kept translucent, because the words under it
-        // are the answer: a mark opaque enough to hide them would be a mark the reader has
-        // to scroll away from to read what it found. The dark page takes less of it, since
-        // an overlay there costs the light text more of its contrast.
+        // Search rules sit at the foot of each match's line box, so they preserve
+        // the glyph contrast and any highlight written into the document.
         if self.hit_brush.is_none() {
-            let mut c = d2d(Rgb { r: 0.99, g: 0.85, b: 0.15 });
-            c.a = if self.palette.dark { 0.30 } else { 0.38 };
+            let c = d2d(if self.palette.dark {
+                Rgb { r: 0.95, g: 0.79, b: 0.30 }
+            } else {
+                Rgb { r: 0.59, g: 0.42, b: 0.06 }
+            });
             self.hit_brush = unsafe { rt.CreateSolidColorBrush(&c, None).ok() };
         }
-        // The hit the reader is on is the same pen pressed harder, with a touch of orange
-        // in it: a page with forty marks has to say which one `Enter` is about to leave,
-        // and a difference only in strength is one a glance can miss.
         if self.focus_brush.is_none() {
-            let mut c = d2d(Rgb { r: 1.0, g: 0.64, b: 0.06 });
-            c.a = if self.palette.dark { 0.45 } else { 0.55 };
+            let c = d2d(if self.palette.dark {
+                Rgb { r: 1.0, g: 0.59, b: 0.28 }
+            } else {
+                Rgb { r: 0.76, g: 0.32, b: 0.07 }
+            });
             self.focus_brush = unsafe { rt.CreateSolidColorBrush(&c, None).ok() };
         }
         // The frame has to be quiet. It is there to say where a field begins and stops,
@@ -13134,25 +13129,21 @@ impl View {
     /// document's line index, so a page change never renumbers a selection.
     unsafe fn draw_page_overlays(&self, target: &ID2D1RenderTarget, up: Pt, top: Pt, bottom: Pt) {
         if let Some(f) = self.find.as_ref() {
-            // The current hit is drawn last. Hits can overlap -- a search for `aa` in
-            // `aaaa` stands at every character -- and a neighbour's band laid over the
-            // one mark in orange would tint away the only answer to "which of these is
-            // `Enter` about to leave". Every other hit goes underneath it.
+            // Draw the heavier rule last so it stays distinct where hits overlap.
             let others = f.marks.iter().enumerate().filter(|(i, _)| *i != f.focus);
             let current = f.marks.get(f.focus).map(|m| (f.focus, m));
             for (i, m) in others.chain(current) {
-                let brush = if i == f.focus { &self.focus_brush } else { &self.hit_brush };
+                let focused = i == f.focus;
+                let brush = if focused { &self.focus_brush } else { &self.hit_brush };
                 let Some(brush) = brush.clone() else { continue };
+                let thickness = unit_px(self.dpi) * if focused { 2.5 } else { 1.25 };
                 for (x, y, w, h) in selection_rects(&self.sel_index, *m) {
                     if y + h < top || y > bottom {
                         continue;
                     }
-                    let r = D2D_RECT_F {
-                        left: x + self.shift_at(x, y),
-                        top: y - up,
-                        right: x + w + self.shift_at(x, y),
-                        bottom: y + h - up,
-                    };
+                    let x = x + self.shift_at(x, y);
+                    let base = y + h - up;
+                    let r = D2D_RECT_F { left: x, top: base - thickness.min(h), right: x + w, bottom: base };
                     target.FillRectangle(&r, &brush);
                 }
             }
