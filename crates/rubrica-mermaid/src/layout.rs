@@ -333,6 +333,8 @@ const RANK_GAP: f32 = 2.2;
 /// How much room a node keeps around its words, in ems.
 const PAD_X: f32 = 0.9;
 const PAD_Y: f32 = 0.7;
+const ER_FIELD_SIZE: f32 = 0.9;
+const ER_HEADER_GAP: f32 = 0.7;
 /// The shortest an empty shape may be, in ems.
 const MIN_SPAN: f32 = 1.6;
 /// An arrow head's length and half-width, in ems.
@@ -347,7 +349,7 @@ pub fn layout(diagram: &Diagram, size: f32, m: DiagramMeasure<'_>) -> Scene {
     match diagram {
         Diagram::Graph { kind, direction, nodes, edges, groups, title } => {
             let mut model = Model::build(nodes, edges, groups);
-            model.measure(size, m);
+            model.measure(size, m, *kind == DiagramKind::Er);
             model.size(size);
             model.tree = *kind == DiagramKind::Mindmap;
             match kind {
@@ -482,6 +484,7 @@ fn place_label(
 /// where it ended up.
 struct Item {
     node: Node,
+    header: Option<Measured>,
     measured: Measured,
     left: f32,
     top: f32,
@@ -494,6 +497,14 @@ struct Item {
 impl Item {
     fn rect(&self) -> Rect {
         Rect { left: self.left, top: self.top, right: self.left + self.width, bottom: self.top + self.height }
+    }
+
+    fn along(&self, vertical: bool) -> f32 {
+        if vertical { self.height } else { self.width }
+    }
+
+    fn across(&self, vertical: bool) -> f32 {
+        self.along(!vertical)
     }
 }
 
@@ -520,7 +531,7 @@ impl Model {
         let empty = Measured { lines: Vec::new(), widths: Vec::new(), line_h: 0.0, ascent: 0.0, descent: 0.0 };
         let items = nodes
             .iter()
-            .map(|n| Item { node: n.clone(), measured: empty.clone(), left: 0.0, top: 0.0, width: 0.0, height: 0.0, rank: 0 })
+            .map(|n| Item { node: n.clone(), header: None, measured: empty.clone(), left: 0.0, top: 0.0, width: 0.0, height: 0.0, rank: 0 })
             .collect();
         let mut model = Model { items, links: Vec::new(), groups: Vec::new(), tree: false };
         for edge in edges {
@@ -547,9 +558,16 @@ impl Model {
         self.items.iter().position(|i| i.node.id == id)
     }
 
-    fn measure(&mut self, size: f32, m: DiagramMeasure<'_>) {
+    fn measure(&mut self, size: f32, m: DiagramMeasure<'_>, entities: bool) {
         for item in &mut self.items {
-            item.measured = measure_label(item.node.text(), size, TextRole::Node, false, m);
+            if entities {
+                item.header = Some(measure_label(&item.node.id, size, TextRole::Title, false, m));
+                if !item.node.label.is_empty() {
+                    item.measured = measure_label(&item.node.label, size * ER_FIELD_SIZE, TextRole::Node, false, m);
+                }
+            } else {
+                item.measured = measure_label(item.node.text(), size, TextRole::Node, false, m);
+            }
         }
     }
 
@@ -563,8 +581,13 @@ impl Model {
                 NodeShape::Parallelogram | NodeShape::Trapezoid | NodeShape::Asymmetric => 1.4,
                 _ => 1.0,
             };
-            let mut w = item.measured.width() * slant + size * PAD_X * 2.0;
+            let label_width = item.header.as_ref().map_or(item.measured.width(), |name| name.width().max(item.measured.width()));
+            let mut w = label_width * slant + size * PAD_X * 2.0;
             let mut h = item.measured.height() + size * PAD_Y * 2.0;
+            if let Some(name) = &item.header {
+                h += name.height();
+                if !item.measured.lines.is_empty() { h += size * ER_HEADER_GAP; }
+            }
             match shape {
                 NodeShape::Circle | NodeShape::DoubleCircle => {
                     let d = w.max(h);
@@ -591,6 +614,8 @@ impl Model {
 /// draw the whole thing.
 fn graph_scene(model: &mut Model, direction: Direction, size: f32, m: DiagramMeasure<'_>, title: &str, kind: &'static str) -> Scene {
     let mut scene = Scene { kind, ..Scene::default() };
+    let vertical = matches!(direction, Direction::TopBottom | Direction::BottomTop);
+    let entities = kind == "er";
     // The flow's own coordinates: `along` runs down the ranks, `across` sideways, and
     // which of the page's axes those are is the diagram's direction.
     let ranks = rank(model);
@@ -613,14 +638,17 @@ fn graph_scene(model: &mut Model, direction: Direction, size: f32, m: DiagramMea
             }
         })
         .collect();
-    let room = edge_room(model, &ranks, &edge_text, size);
-    let (along, across) = place(model, &ranks, size, &room);
+    let slots = edge_slots(model, ranks.len(), &edge_text, vertical, entities);
+    let room: Vec<_> = slots.iter().map(|s| {
+        let count = if vertical { s.count.saturating_sub(1) } else { s.count };
+        count as f32 * (s.span + size * 0.6)
+    }).collect();
+    let (along, across) = place(model, &ranks, size, &room, vertical);
     let mut centers: Vec<Point> = (0..model.items.len()).map(|i| to_page(along[i], across[i], direction)).collect();
     // A `BT` or `RL` diagram is the same picture read the other way: its first rank
     // stands at the bottom, or at the right, and the arrows follow the boxes they
     // actually connect.
     if matches!(direction, Direction::BottomTop | Direction::RightLeft) {
-        let vertical = matches!(direction, Direction::BottomTop);
         let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
         for (i, item) in model.items.iter().enumerate() {
             let half = if vertical { item.height * 0.5 } else { item.width * 0.5 };
@@ -644,7 +672,6 @@ fn graph_scene(model: &mut Model, direction: Direction, size: f32, m: DiagramMea
     // The panels settle once the boxes are on the page: padding is only worth having
     // if it stays off everything that is not a member, which may move boxes and whole
     // groups before the edges are routed.
-    let vertical = matches!(direction, Direction::TopBottom | Direction::BottomTop);
     let panels = settle_panels(model, &ranks, vertical, size, m, &edge_text);
     // Panels first: they sit behind everything they contain.
     for panel in &panels {
@@ -677,7 +704,23 @@ fn graph_scene(model: &mut Model, direction: Direction, size: f32, m: DiagramMea
         let (path, fill) = shape_path(item.node.shape, item.rect(), size);
         scene.shapes.push(Shape { path, fill, stroke: Stroke::Normal, ink: Ink::Stroke });
         // A start or end disc carries no words: it is a mark, not a box.
-        if !matches!(item.node.shape, NodeShape::Start | NodeShape::Finish) {
+        if let Some(name) = &item.header {
+            let left = item.left + size * PAD_X;
+            let width = item.width - 2.0 * size * PAD_X;
+            let top = item.top + size * PAD_Y;
+            place_label(&mut scene.labels, name, left, width, top, name.height(),
+                size, Alignment::Center, Ink::Text, TextRole::Title, 700, false);
+            if !item.measured.lines.is_empty() {
+                let y = top + name.height() + size * ER_HEADER_GAP * 0.35;
+                scene.shapes.push(Shape {
+                    path: ShapePath::line(Point::new(left, y), Point::new(left + width, y)),
+                    fill: None, stroke: Stroke::Thin, ink: Ink::Stroke,
+                });
+                place_label(&mut scene.labels, &item.measured, left, width,
+                    top + name.height() + size * ER_HEADER_GAP, item.measured.height(),
+                    size * ER_FIELD_SIZE, Alignment::Left, Ink::Text, TextRole::Node, 400, false);
+            }
+        } else if !matches!(item.node.shape, NodeShape::Start | NodeShape::Finish) {
             place_label(
                 &mut scene.labels,
                 &item.measured,
@@ -704,21 +747,6 @@ fn graph_scene(model: &mut Model, direction: Direction, size: f32, m: DiagramMea
     // The strip between each pair of ranks, and the slot each edge name there takes:
     // two names in one gap stack instead of landing on each other.
     let bands: Vec<(f32, f32)> = (0..ranks.len().saturating_sub(1)).map(|b| band_of(model, &ranks, b, vertical)).collect();
-    let mut tallest = vec![0.0f32; bands.len()];
-    let mut total = vec![0usize; bands.len()];
-    for (link, text) in model.links.iter().zip(&edge_text) {
-        let Some(text) = text else { continue };
-        if link.from == link.to {
-            continue;
-        }
-        let (a, b) = (model.items[link.from].rank, model.items[link.to].rank);
-        if a.abs_diff(b) != 1 {
-            continue;
-        }
-        let boundary = a.min(b);
-        tallest[boundary] = tallest[boundary].max(text.height());
-        total[boundary] += 1;
-    }
     let mut slot = vec![0usize; bands.len()];
     for index in order {
         let route = {
@@ -740,18 +768,19 @@ fn graph_scene(model: &mut Model, direction: Direction, size: f32, m: DiagramMea
         if let Some(text) = &edge_text[index] {
             let at = route.label.unwrap_or(Point::new(0.0, 0.0));
             let (w, h) = (text.width(), text.height());
-            let (a, b) = (model.items[link.from].rank, model.items[link.to].rank);
-            let center = if link.from != link.to && a.abs_diff(b) == 1 {
-                let boundary = a.min(b);
+            let center = if let Some(boundary) = edge_label_boundary(model, link, entities) {
                 let mine = slot[boundary];
                 slot[boundary] += 1;
                 let (lo, hi) = bands[boundary];
-                let spacing = (hi - lo - tallest[boundary]) / total[boundary] as f32;
-                let sit = lo + tallest[boundary] * 0.5 + (mine as f32 + 0.5) * spacing;
+                let spacing = (hi - lo) / slots[boundary].count as f32;
+                let sit = lo + (mine as f32 + 0.5) * spacing;
                 if vertical {
                     Point::new(at.x, sit)
                 } else {
-                    Point::new(sit, at.y)
+                    let y = if entities && model.items[link.from].rank.abs_diff(model.items[link.to].rank) > 1 {
+                        model.items[link.from].rect().center().y
+                    } else { at.y };
+                    Point::new(sit, y)
                 }
             } else {
                 at
@@ -921,33 +950,43 @@ fn barycenter(model: &Model, node: usize, down: bool, position: &[usize]) -> f32
     }
 }
 
-/// Where the nodes are: `along` is the distance down the ranks, `across` the distance
-/// sideways. Both in points from the flow's own origin.
-/// The extra room each rank boundary owes the edge names that cross it: one slot per
-/// name, so two names in the same gap stack instead of landing on each other.
-fn edge_room(model: &Model, ranks: &[Vec<usize>], edge_text: &[Option<Measured>], size: f32) -> Vec<f32> {
-    let boundaries = ranks.len().saturating_sub(1);
-    let mut slots = vec![0usize; boundaries];
-    let mut tallest = vec![0.0f32; boundaries];
+#[derive(Clone, Default)]
+struct EdgeSlots {
+    count: usize,
+    span: f32,
+}
+
+fn edge_label_boundary(model: &Model, link: &Link, entities: bool) -> Option<usize> {
+    let (from, to) = (model.items[link.from].rank, model.items[link.to].rank);
+    if from.abs_diff(to) == 1 {
+        Some(from.min(to))
+    } else if entities && from != to {
+        // Keep a distant relation's label in the first gap beside its source.
+        Some(if from < to { from } else { from - 1 })
+    } else {
+        None
+    }
+}
+
+fn edge_slots(
+    model: &Model, ranks: usize, edge_text: &[Option<Measured>], vertical: bool, entities: bool,
+) -> Vec<EdgeSlots> {
+    let mut slots = vec![EdgeSlots::default(); ranks.saturating_sub(1)];
     for (link, text) in model.links.iter().zip(edge_text) {
         let Some(text) = text else { continue };
-        let (a, b) = (model.items[link.from].rank, model.items[link.to].rank);
-        if a.abs_diff(b) != 1 {
-            continue;
+        if let Some(boundary) = edge_label_boundary(model, link, entities) {
+            slots[boundary].count += 1;
+            let span = if vertical { text.height() } else { text.width() };
+            slots[boundary].span = slots[boundary].span.max(span);
         }
-        let boundary = a.min(b);
-        slots[boundary] += 1;
-        tallest[boundary] = tallest[boundary].max(text.height());
     }
-    (0..boundaries)
-        .map(|b| if slots[b] >= 2 { (slots[b] - 1) as f32 * (tallest[b] + size * 0.6) } else { 0.0 })
-        .collect()
+    slots
 }
 
 /// Lay the ranks out along the flow and the boxes out across it. `room` carries one
 /// extra gap per rank boundary, in points, for the edge names that have to stack in
 /// that gap rather than sit on top of each other.
-fn place(model: &mut Model, ranks: &[Vec<usize>], size: f32, room: &[f32]) -> (Vec<f32>, Vec<f32>) {
+fn place(model: &Model, ranks: &[Vec<usize>], size: f32, room: &[f32], vertical: bool) -> (Vec<f32>, Vec<f32>) {
     let n = model.items.len();
     let mut along = vec![0.0f32; n];
     let mut across = vec![0.0f32; n];
@@ -964,7 +1003,7 @@ fn place(model: &mut Model, ranks: &[Vec<usize>], size: f32, room: &[f32]) -> (V
                 if i > 0 {
                     total += size * SIBLING_GAP;
                 }
-                total += model.items[node].width;
+                total += model.items[node].across(vertical);
             }
             total
         })
@@ -972,18 +1011,19 @@ fn place(model: &mut Model, ranks: &[Vec<usize>], size: f32, room: &[f32]) -> (V
     for (r, rank) in ranks.iter().enumerate() {
         let mut at = -spans[r] * 0.5;
         for &node in rank {
-            across[node] = at + model.items[node].width * 0.5;
-            at += model.items[node].width + size * SIBLING_GAP;
+            let span = model.items[node].across(vertical);
+            across[node] = at + span * 0.5;
+            at += span + size * SIBLING_GAP;
         }
     }
-    separate(model, ranks, &mut across, size);
+    separate(model, ranks, &mut across, size, vertical);
     // Then down: each rank stands below the tallest thing in the rank before it, and
     // is pushed further down while any node is not yet clear of the one before.
     let mut tops: Vec<f32> = vec![0.0; ranks.len()];
     for r in 1..ranks.len() {
         let above = ranks[r - 1]
             .iter()
-            .map(|n| tops[r - 1] + model.items[*n].height)
+            .map(|n| tops[r - 1] + model.items[*n].along(vertical))
             .fold(f32::NEG_INFINITY, f32::max);
         tops[r] = above + size * RANK_GAP + room[r - 1];
     }
@@ -999,7 +1039,7 @@ fn place(model: &mut Model, ranks: &[Vec<usize>], size: f32, room: &[f32]) -> (V
         for r in (from + 1)..to {
             let above = ranks[r - 1]
                 .iter()
-                .map(|n| tops[r - 1] + model.items[*n].height)
+                .map(|n| tops[r - 1] + model.items[*n].along(vertical))
                 .fold(f32::NEG_INFINITY, f32::max);
             let wanted = above + size * RANK_GAP * 1.6;
             if tops[r] < wanted {
@@ -1011,24 +1051,24 @@ fn place(model: &mut Model, ranks: &[Vec<usize>], size: f32, room: &[f32]) -> (V
     for r in 1..ranks.len() {
         let above = ranks[r - 1]
             .iter()
-            .map(|n| tops[r - 1] + model.items[*n].height)
+            .map(|n| tops[r - 1] + model.items[*n].along(vertical))
             .fold(f32::NEG_INFINITY, f32::max);
         if tops[r] < above + size * RANK_GAP * 0.8 + room[r - 1] {
             tops[r] = above + size * RANK_GAP * 0.8 + room[r - 1];
         }
         for &node in &ranks[r] {
-            along[node] = tops[r] + model.items[node].height * 0.5;
+            along[node] = tops[r] + model.items[node].along(vertical) * 0.5;
         }
     }
     for &node in &ranks[0] {
-        along[node] = tops[0] + model.items[node].height * 0.5;
+        along[node] = tops[0] + model.items[node].along(vertical) * 0.5;
     }
     (along, across)
 }
 
 /// Keep the boxes in one rank off each other's shoulders, in the order they were
 /// ordered in, which is the only thing the barycenter pass can promise.
-fn separate(model: &Model, ranks: &[Vec<usize>], across: &mut [f32], size: f32) {
+fn separate(model: &Model, ranks: &[Vec<usize>], across: &mut [f32], size: f32, vertical: bool) {
     for rank in ranks {
         if rank.len() < 2 {
             continue;
@@ -1042,7 +1082,7 @@ fn separate(model: &Model, ranks: &[Vec<usize>], across: &mut [f32], size: f32) 
                 if across[b] < across[a] {
                     continue;
                 }
-                let gap = across[b] - across[a] - (model.items[a].width + model.items[b].width) * 0.5;
+                let gap = across[b] - across[a] - (model.items[a].across(vertical) + model.items[b].across(vertical)) * 0.5;
                 if gap < size * SIBLING_GAP * 0.5 {
                     let push = (size * SIBLING_GAP * 0.5 - gap) * 0.5;
                     across[a] -= push;
@@ -1060,17 +1100,20 @@ fn separate(model: &Model, ranks: &[Vec<usize>], across: &mut [f32], size: f32) 
 /// The empty strip between two ranks, first edge to far edge on the page: top to
 /// bottom for a rank that runs across, left to right for one that runs down.
 fn band_of(model: &Model, ranks: &[Vec<usize>], boundary: usize, vertical: bool) -> (f32, f32) {
-    let mut lower = f32::NEG_INFINITY;
-    let mut upper = f32::INFINITY;
-    for &node in &ranks[boundary] {
-        let item = &model.items[node];
-        lower = lower.max(if vertical { item.top + item.height } else { item.left + item.width });
+    let bounds = |rank: &[usize]| {
+        rank.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(start, end), &node| {
+            let item = &model.items[node];
+            let first = if vertical { item.top } else { item.left };
+            (start.min(first), end.max(first + item.along(vertical)))
+        })
+    };
+    let (start, end) = bounds(&ranks[boundary]);
+    let (next, next_end) = bounds(&ranks[boundary + 1]);
+    if start <= next {
+        (end, next.max(end))
+    } else {
+        (next_end, start.max(next_end))
     }
-    for &node in &ranks[boundary + 1] {
-        let item = &model.items[node];
-        upper = upper.min(if vertical { item.top } else { item.left });
-    }
-    (lower.min(upper), lower.max(upper))
 }
 
 /// The panel a group's members need: their bounding box, the padding all around it and
@@ -1209,7 +1252,7 @@ fn settle_panels(
             .iter()
             .map(|item| if vertical { item.left + item.width * 0.5 } else { item.top + item.height * 0.5 })
             .collect();
-        separate(model, ranks, &mut across, size);
+        separate(model, ranks, &mut across, size, vertical);
         for (i, item) in model.items.iter_mut().enumerate() {
             if vertical {
                 item.left = across[i] - item.width * 0.5;
@@ -2137,6 +2180,34 @@ mod tests {
     }
 
     #[test]
+    fn er_headings_and_relation_labels_have_their_own_space() {
+        let fixture = include_str!("../../../fixtures/mermaid-er.md");
+        let source = fixture.split("```").nth(1).unwrap().strip_prefix("mermaid").unwrap();
+        let scene = scene_of(source);
+        let boxes = node_boxes(&scene);
+        assert_eq!(boxes.len(), 2);
+        for (i, (name, field)) in [("CUSTOMER", "string name"), ("ORDER", "int id")].into_iter().enumerate() {
+            let title = scene.labels.iter().find(|l| l.text == name).unwrap();
+            let field = scene.labels.iter().find(|l| l.text == field).unwrap();
+            assert_eq!(title.role, TextRole::Title);
+            assert!(title.baseline < field.baseline);
+            assert!(title.left >= boxes[i].left && title.right <= boxes[i].right);
+        }
+        let check_clearance = |scene: &Scene| {
+            let boxes = node_boxes(scene);
+            for shape in scene.shapes.iter().filter(|s| s.fill == Some(Ink::Backdrop)) {
+                assert!(boxes.iter().all(|b| !b.hits(bounding_box(shape))), "relationship label covers a field");
+            }
+        };
+        check_clearance(&scene);
+        check_clearance(&scene_of(
+            "erDiagram\n ACCOUNT {\n string account_reference_number\n }\n \
+            ACCOUNT ||--o{ ORDER : \"accepts multiple long purchase requests\"\n \
+            ORDER ||--o{ LINE_ITEM : contains\n ACCOUNT ||--o{ LINE_ITEM : \"tracks a distant record\"",
+        ));
+    }
+
+    #[test]
     fn an_arrow_head_lands_on_the_edge_of_the_box_it_points_at() {
         let scene = scene_of("graph TD\n a --> b\n");
         let boxes = node_boxes(&scene);
@@ -2372,7 +2443,7 @@ mod tests {
             panic!("a graph")
         };
         let mut model = Model::build(&nodes, &edges, &groups);
-        model.measure(SIZE, &mut mock);
+        model.measure(SIZE, &mut mock, false);
         model.size(SIZE);
         let ranks = rank(&model);
         assert_eq!(ranks.len(), 3, "c, then a, then b");
