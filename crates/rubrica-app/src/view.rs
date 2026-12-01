@@ -13663,9 +13663,24 @@ fn layout_table(
         thickness: if booktabs { rule * k } else { rule * 0.6 * k },
         color: if booktabs { ColorRole::Muted } else { ColorRole::TableRule },
     });
+    let vertical_rule = |x: Pt, top: Pt| Op::Line {
+        x0: x * k,
+        y0: top * k,
+        x1: x * k,
+        y1: top * k,
+        thickness: rule * 0.6 * k,
+        color: ColorRole::TableRule,
+    };
+    // The outside rules start at the top edge. Place them before the header's text
+    // so the display list stays in reading order.
+    let sides_start = ops.len();
+    if !booktabs {
+        ops.extend([vertical_rule(left, grid_top), vertical_rule(left + grid_w, grid_top)]);
+    }
 
     let head_h = paint_row(&t.head, y, true, 0, ops, hots, sel, boxes_out);
     y += head_h;
+    let header_bottom = y;
     // The header's rule is the one line a grid cannot do without, so it is the darkest
     // of them; the rules between rows only have to say where a row ends, and are drawn
     // lighter so that a page of tables reads as text with structure rather than as a
@@ -13678,42 +13693,23 @@ fn layout_table(
         thickness: rule * k,
         color: ColorRole::Muted,
     });
-    // The grid's vertical rules, placed here rather than after the rows. The boundaries
-    // are the widths themselves rather than `grid_w` divided up: a cell is laid out at
-    // its column's measured width, and a rule between two other numbers would sit on
-    // top of somebody's ink. The grid's own two edges are rules too -- an open right
-    // side reads as a table cut off, not as a table ended. Booktabs draws none of
-    // them: its columns stand apart by their own spacing, and the three rules the
-    // style is made of say where the table begins and ends.
-    //
-    // They stand in front of the rows because the list is read as a sequence of tops:
-    // a rule pushed after them carried the grid's own top while sitting below every op
-    // in front of it, and the page's binary search over ops reads that as a page out of
-    // reading order and never recovers from it. Their height is the grid's, which the
-    // rows have only just told, so it is filled in below; their top is the header's
-    // bottom, which is where the rows begin and what the op before them says too.
-    let mut row_bottoms: Vec<f32> = Vec::with_capacity(t.rows.len());
-    let vrules_at = ops.len();
+    // Interior rules start under the header at each measured column boundary.
+    let columns_start = ops.len();
     if !booktabs {
         let mut edge = left;
-        for i in 0..=widths.len() {
-            if i > 0 {
-                edge += widths[i - 1];
-            }
-            ops.push(Op::Line {
-                x0: edge * k,
-                y0: y * k,
-                x1: edge * k,
-                y1: y * k,
-                thickness: rule * 0.6 * k,
-                color: ColorRole::TableRule,
-            });
+        for width in &widths[..cols - 1] {
+            edge += width;
+            ops.push(vertical_rule(edge, header_bottom));
         }
     }
+    let header_end = ops.len();
+    let mut first_row_bottom = header_bottom;
     for (r, row) in t.rows.iter().enumerate() {
         let row_h = paint_row(row, y, false, r, ops, hots, sel, boxes_out);
         y += row_h;
-        row_bottoms.push(y);
+        if r == 0 {
+            first_row_bottom = y;
+        }
         // A cell that wraps has no other ending. Without a rule under each row, the
         // second line of one cell reads as the first line of the cell below it -- which
         // is exactly the failure a grid of narrow columns produces on every row, and the
@@ -13742,29 +13738,19 @@ fn layout_table(
             thickness: rule * k,
             color: ColorRole::Muted,
         });
-    } else {
-        // The grid's bottom is known, so the vertical rules reach it.
-        for op in &mut ops[vrules_at..vrules_at + widths.len() + 1] {
-            if let Op::Line { y1, .. } = op {
+    }
+    // The copied sides frame a repeated PDF header. The body paints the remaining
+    // length from the header's bottom to the page cut or the table's foot.
+    let mut header_ops = ops[header_start..header_end].to_vec();
+    if !booktabs {
+        let sides = (sides_start..sides_start + 2).map(|i| (i, header_bottom));
+        let columns = (columns_start..header_end).map(|i| (i, first_row_bottom));
+        for (i, fragment_bottom) in sides.chain(columns) {
+            if let Op::Line { y1, .. } = &mut ops[i] {
                 *y1 = y * k;
             }
-        }
-    }
-    // The header a continuation page redraws: the panel, the rules the style puts at
-    // the table's top, the header's own words, and -- for the grid -- the vertical
-    // rules' segment down to the first row, without which a redrawn header arrives
-    // as a bar that ended, its columns missing. The grid's rules are in the list from
-    // `vrules_at`, so its fragment is cut past them, and the segment is clipped to the
-    // first row's own bottom because the originals reach the grid's foot. Booktabs
-    // ends the fragment on its header rule, which says where the header ended the way
-    // the grid's segments do.
-    let frag_end = if booktabs { vrules_at } else { vrules_at + widths.len() + 1 };
-    let mut header_ops = ops[header_start..frag_end].to_vec();
-    if !booktabs {
-        let first_bottom = t.rows.first().map_or(y, |_| row_bottoms[0]);
-        for op in header_ops.iter_mut().skip(vrules_at - header_start) {
-            if let Op::Line { y1, .. } = op {
-                *y1 = first_bottom * k;
+            if let Op::Line { y1, .. } = &mut header_ops[i - header_start] {
+                *y1 = fragment_bottom * k;
             }
         }
     }
@@ -19841,6 +19827,19 @@ mod tests {
         assert_eq!(verticals(&book), 0, "booktabs drew a vertical rule");
         assert_eq!(horizontals(&book), 3, "booktabs is three rules");
         assert!(horizontals(&grid) > 3, "the grid rules more rows than booktabs");
+
+        let span = &grid.table_spans[0];
+        let header = &grid.table_headers[span.header];
+        let scale = scale_of(DPI);
+        let has_side = |ops: &[Op], x: Pt, bottom: Pt| {
+            ops.iter().any(|op| matches!(op, Op::Line { x0, x1, y0, y1, .. }
+                if *x0 == x && *x1 == x && (*y0 - span.y * scale).abs() < 0.01
+                && (*y1 - bottom * scale).abs() < 0.01))
+        };
+        for x in [span.left, span.right] {
+            assert!(has_side(&grid.ops, x, span.y + span.height), "a table side must frame the whole grid");
+            assert!(has_side(&header.ops, x, header.y + header.height), "a repeated header needs the same side");
+        }
 
         // The heavier rules are booktabs' own: its top and bottom rules are the muted ink
         // at the full rule weight, where the grid's hairlines are faint.
