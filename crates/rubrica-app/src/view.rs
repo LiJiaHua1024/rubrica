@@ -340,12 +340,12 @@ impl CardPaint {
     }
 }
 
-fn page_stack_layout_for(client_w: f32, client_h: f32, content_dx: f32) -> PageStackLayout {
+fn page_stack_layout_for(client_w: f32, client_h: f32, content_dx: f32, top_bar: f32) -> PageStackLayout {
     let content_dx = content_dx.clamp(0.0, client_w.max(1.0));
     let area_width = (client_w - content_dx).max(1.0);
     let width = (area_width - PAGE_STACK_INSET * 2.0).max(1.0);
     let left = content_dx + (area_width - width) * 0.5;
-    let top = TOPBAR_H + PAGE_STACK_INSET;
+    let top = top_bar + PAGE_STACK_INSET;
     let content_height =
         (client_h - top - PAGE_STACK_INSET - PAGE_STACK_PEEK - PAGE_FOOTER_H).max(1.0);
     PageStackLayout {
@@ -2635,14 +2635,20 @@ fn caption_button_rect(index: f32, client_w: f32) -> (f32, f32, f32, f32) {
 /// names a control by how many widths of strip stand between it and the right edge.
 fn caption_button_at(x: f32, y: f32, client_w: f32) -> Option<CapBtn> {
     if !(0.0..TOPBAR_H).contains(&y) { return None; }
-    let index = ((client_w - x) / CAPTION_BTN_W).floor();
-    (0.0..CAPTION_ORDER.len() as f32).contains(&index).then(|| CAPTION_ORDER[index as usize])
+    CAPTION_ORDER.iter().enumerate().find_map(|(index, &button)| {
+        let (left, _, right, _) = caption_button_rect(index as f32, client_w);
+        (left..right).contains(&x).then_some(button)
+    })
 }
 
 /// Points to device independent pixels at the target's DPI.
 #[inline]
 fn scale_of(dpi: f32) -> f32 {
     dpi / 72.0
+}
+
+fn top_bar_height(dpi: f32) -> f32 {
+    TOPBAR_H * unit_px(dpi)
 }
 
 /// The DPI the window's render target is made at, and never changed from.
@@ -2732,7 +2738,7 @@ fn scroll_dip(scroll: Pt, dpi: f32) -> Pt {
 
 /// The display list's translation puts document scroll zero below the tab strip.
 fn scroll_paint_offset(scroll: Pt, dpi: f32) -> Pt {
-    scroll_dip(scroll, dpi) - TOPBAR_H
+    scroll_dip(scroll, dpi) - top_bar_height(dpi)
 }
 
 /// Milliseconds since the machine booted, which is the only clock a resting pointer
@@ -2894,7 +2900,6 @@ const FIND_W: f32 = 340.0;
 /// The bar hangs over the page, so every unit of it is a unit of prose the reader cannot
 /// read while the bar is up -- which is the price of the bar, not a thing to skimp on.
 const FIND_H: f32 = 36.0;
-const FIND_TOP: f32 = TOPBAR_H + 8.0;
 /// Kept from the window's right edge -- more than the thumb's track needs, so that the
 /// one thing the reader has to grip is never under the thing that appeared by accident.
 const FIND_EDGE: f32 = 16.0;
@@ -2911,11 +2916,11 @@ const FIND_EDIT_ID: usize = 0x5141;
 
 /// The panel's rect, measured from the top of the *window* -- the bar is pinned to the
 /// glass, not to the page.
-fn find_panel(client_w: f32) -> (f32, f32, f32, f32) {
+fn find_panel(client_w: f32, dpi: f32) -> (f32, f32, f32, f32) {
     // A window narrower than the bar gives up width rather than hanging off the left edge,
     // where a box with no words beside it is all that would be left of it.
     let w = FIND_W.min((client_w - 2.0 * FIND_EDGE).max(0.0));
-    (client_w - FIND_EDGE - w, FIND_TOP, w, FIND_H)
+    (client_w - FIND_EDGE - w, top_bar_height(dpi) + 8.0, w, FIND_H)
 }
 
 /// The text box inside the panel, in the panel's own units -- the ones `find_panel`
@@ -2923,8 +2928,8 @@ fn find_panel(client_w: f32) -> (f32, f32, f32, f32) {
 /// is placed in physical pixels, which is a different coordinate system even where the
 /// two are the same size; `position_edit` is where they are turned into one another,
 /// and it is the only place that is allowed to multiply anything.
-fn find_edit(client_w: f32, line: Pt) -> (i32, i32, i32, i32) {
-    let (x, y, w, h) = find_panel(client_w);
+fn find_edit(client_w: f32, line: Pt, dpi: f32) -> (i32, i32, i32, i32) {
+    let (x, y, w, h) = find_panel(client_w, dpi);
     let box_w = (w - 2.0 * FIND_PAD - FIND_COUNT).max(48.0);
     // Tall enough for the line the monitor has scaled the words to, plus a
     // little air above and below it. The words are `line` tall on a 96 dpi
@@ -2942,12 +2947,12 @@ fn find_edit(client_w: f32, line: Pt) -> (i32, i32, i32, i32) {
 
 /// Where the panel's search box goes: across the panel, the same small air in from each
 /// edge that the panel leaves around its rows, and the height the rows were moved down by.
-fn tree_search_box(panel_w: f32, line: Pt) -> (i32, i32, i32, i32) {
+fn tree_search_box(panel_w: f32, line: Pt, dpi: f32) -> (i32, i32, i32, i32) {
     let pad = 6.0;
     let box_h = (line + 2.0 * pad).max(TREE_SEARCH_H - 2.0 * pad).max(12.0);
     (
         pad as i32,
-        (TOPBAR_H + pad) as i32,
+        (top_bar_height(dpi) + pad) as i32,
         (panel_w - 2.0 * pad).max(48.0) as i32,
         box_h as i32,
     )
@@ -2955,8 +2960,8 @@ fn tree_search_box(panel_w: f32, line: Pt) -> (i32, i32, i32, i32) {
 
 /// Whether a window point is on the bar's panel, which is this view's own paint and so
 /// hides whatever page is under it.
-fn in_find_panel(x: f32, y: f32, client_w: f32) -> bool {
-    let (px, py, pw, ph) = find_panel(client_w);
+fn in_find_panel(x: f32, y: f32, client_w: f32, dpi: f32) -> bool {
+    let (px, py, pw, ph) = find_panel(client_w, dpi);
     x >= px && x <= px + pw && y >= py && y <= py + ph
 }
 
@@ -4679,13 +4684,13 @@ fn is_written(seen: Option<Stamp>, now: Option<Stamp>) -> bool {
 /// window's own head and foot are therefore in the band, which they were not before: the
 /// capture keeps reporting a pointer that has left the window, and a drag that has left
 /// the window is the plainest "keep going" this surface is ever given.
-fn edge_scroll_step(y: f32, bottom: f32) -> Option<Pt> {
+fn edge_scroll_step(y: f32, top: f32, bottom: f32) -> Option<Pt> {
     const EDGE: f32 = 20.0;
     const STEP: Pt = 6.0;
     const RAMP: Pt = 0.25;
     const CAP: Pt = 24.0;
-    if y < TOPBAR_H + EDGE {
-        let over = (TOPBAR_H - y).max(0.0);
+    if y < top + EDGE {
+        let over = (top - y).max(0.0);
         Some(-(STEP + over * RAMP).min(CAP))
     } else if y > bottom - EDGE {
         let over = (y - bottom).max(0.0);
@@ -4996,7 +5001,7 @@ impl View {
         } else {
             scroll_dip(self.scroll, self.dpi)
         };
-        let bottom = top + (self.content_bottom() - TOPBAR_H).max(1.0);
+        let bottom = top + (self.content_bottom() - top_bar_height(self.dpi)).max(1.0);
         let band = visible_band(&self.ops, &self.ops_reach, top, bottom, self.ops_sorted);
         let mut left = f32::INFINITY;
         let mut right = f32::NEG_INFINITY;
@@ -5485,7 +5490,7 @@ impl View {
                     }
                 }
                 let (x, y) = (pt.x as f32, pt.y as f32);
-                if y < TOPBAR_H {
+                if y < top_bar_height(self.dpi) {
                     // The strip's own controls answer as client ink; the room around
                     // them is the caption they sit in. A pill is never laid out under
                     // the window controls, so asking them first costs a tab nothing --
@@ -6125,7 +6130,7 @@ impl View {
                 // The strip answers for its own presses, and keeps the page's: a close
                 // zone first, then a pill, and a press on neither is a press on nothing
                 // at all.
-                if y < TOPBAR_H {
+                if y < top_bar_height(self.dpi) {
                     // A window control lights where it was pressed and waits: the act
                     // belongs to the release, and only if the release finds the press
                     // again where it began.
@@ -6176,7 +6181,7 @@ impl View {
                     return LRESULT(0);
                 }
                 if self.find.is_some()
-                    && in_find_panel(x - self.content_dx(), y, (self.client_w - self.content_dx()).max(1.0))
+                    && in_find_panel(x - self.content_dx(), y, (self.client_w - self.content_dx()).max(1.0), self.dpi)
                 {
                     return LRESULT(0);
                 }
@@ -6193,7 +6198,7 @@ impl View {
                 if self.thumb_hit(x, y) {
                     self.dragging = true;
                     if let Some((_, ty, _, th)) = self.thumb_rect() {
-                        self.thumb_grab = (y - TOPBAR_H - ty).clamp(0.0, th);
+                        self.thumb_grab = (y - top_bar_height(self.dpi) - ty).clamp(0.0, th);
                     }
                     self.scroll_to_thumb(y);
                 } else if let Some(i) = self.hot_at(x, y) {
@@ -6268,7 +6273,7 @@ impl View {
                     // The strip's pills and its overflow control are as much a hand as a
                     // link is; the window controls keep the arrow, the way the system's
                     // own do.
-                    let over = if py < TOPBAR_H {
+                    let over = if py < top_bar_height(self.dpi) {
                         self.caption_button_at(px, py).is_none()
                             && (self.tab_at(px, py).is_some() || self.tab_overflow_at(px, py))
                     } else {
@@ -6307,7 +6312,7 @@ impl View {
                         self.tracking_leave = true;
                     }
                 }
-                if y < TOPBAR_H {
+                if y < top_bar_height(self.dpi) {
                     self.cap_hot = self.caption_button_at(x, y);
                     self.tab_hot = if self.cap_hot.is_none() { self.tab_at(x, y) } else { None };
                     self.overflow_hot = self.cap_hot.is_none()
@@ -6550,7 +6555,7 @@ impl View {
             // A stop the window cannot reach is not a page the reader can stand on: the
             // walk ends at the last one that is, so a press near the end of a document
             // leaves them at the end of it rather than counting pages that never move.
-            let view_h = (self.content_bottom() - TOPBAR_H).max(1.0) / scale_of(self.dpi);
+            let view_h = (self.content_bottom() - top_bar_height(self.dpi)).max(1.0) / scale_of(self.dpi);
             let end = max_scroll_of(self.content_h, self.theme.base, view_h);
             let last = page_index_at(&self.page_starts, end);
             let from = self.current_page_index().min(last);
@@ -6675,7 +6680,7 @@ impl View {
             let start = self.page_start(index).unwrap_or(0.0);
             Some((x - tx, y + start * scale_of(self.dpi) - body_top))
         } else {
-            if y < TOPBAR_H || y >= self.content_bottom() || x < self.content_dx() { return None; }
+            if y < top_bar_height(self.dpi) || y >= self.content_bottom() || x < self.content_dx() { return None; }
             Some((x - self.content_dx() - self.resize_page_shift(), document_y(y, self.scroll, self.dpi)))
         }
     }
@@ -6700,14 +6705,14 @@ impl View {
             inside.then_some((cx, cy))
         } else {
             let cy = y - scroll_paint_offset(self.scroll, self.dpi);
-            (cy >= TOPBAR_H).then_some((x + self.content_dx() + self.resize_page_shift(), cy))
+            (cy >= top_bar_height(self.dpi)).then_some((x + self.content_dx() + self.resize_page_shift(), cy))
         }
     }
 
     /// The band a floating note may sit in: the viewport the strip leaves, and clear
     /// of the docked tree, which is the reader's not the note's to cover.
     fn bubble_band(&self) -> (f32, f32, f32, f32) {
-        (self.content_dx().max(0.0), TOPBAR_H, self.client_w, self.content_bottom())
+        (self.content_dx().max(0.0), top_bar_height(self.dpi), self.client_w, self.content_bottom())
     }
 
     /// Where the open note is drawn, in the window's own pixels.
@@ -7148,7 +7153,7 @@ impl View {
     /// message into a document-start caret. Cross-page selection is a separate gesture.
     fn edge_step(&self, y: f32) -> Option<Pt> {
         if self.reading_mode == ReadingMode::Stack { return None; }
-        edge_scroll_step(y, self.content_bottom())
+        edge_scroll_step(y, top_bar_height(self.dpi), self.content_bottom())
     }
 
     /// Stop the beat that keeps a held drag scrolling, if it is running.
@@ -7329,7 +7334,7 @@ impl View {
             return;
         }
         let (top, bottom) = (l.y / k, (l.y + l.h) / k);
-        let view = (self.content_bottom() - TOPBAR_H).max(1.0) / k;
+        let view = (self.content_bottom() - top_bar_height(self.dpi)).max(1.0) / k;
         if top < self.scroll {
             self.scroll = top;
         } else if bottom > self.scroll + view {
@@ -7367,7 +7372,7 @@ impl View {
         }
         // The band the page is drawn in, not the whole client: the strip above it and the
         // status bar below are not glass a reader can read a hit through.
-        let view = (self.content_bottom() - TOPBAR_H).max(1.0) / k;
+        let view = (self.content_bottom() - top_bar_height(self.dpi)).max(1.0) / k;
         let middle = (l.y + l.h * 0.5) / k;
         self.scroll = middle - view * 0.5;
         // Near either end of the document there is no middle to reach, and the clamp is
@@ -8597,7 +8602,7 @@ impl View {
             }
             return;
         }
-        let view_h = (self.content_bottom() - TOPBAR_H).max(1.0) / scale_of(self.dpi);
+        let view_h = (self.content_bottom() - top_bar_height(self.dpi)).max(1.0) / scale_of(self.dpi);
         let max = max_scroll_of(self.content_h, self.theme.base, view_h);
         self.scroll = self.scroll.clamp(0.0, max);
     }
@@ -9192,7 +9197,7 @@ impl View {
             let _ = SendMessageW(edit, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
         }
         let line = self.theme.base * FIND_TEXT * scale_of(self.dpi);
-        let (x, y, w, h) = find_edit((self.client_w - self.content_dx()).max(1.0), line);
+        let (x, y, w, h) = find_edit((self.client_w - self.content_dx()).max(1.0), line, self.dpi);
         // The bar and the box are drawn in the render target's unit, and the window
         // manager places a child in pixels of its own -- two coordinate systems, and
         // this the one place that turns the first into the second. It is a conversion
@@ -9349,7 +9354,7 @@ impl View {
             let _ = SendMessageW(edit, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
         }
         let line = self.theme.base * FIND_TEXT * scale_of(self.dpi);
-        let (x, y, w, h) = tree_search_box(self.tree_width, line);
+        let (x, y, w, h) = tree_search_box(self.tree_width, line, self.dpi);
         // The panel is drawn in the render target's unit and the window manager places a
         // child in pixels of its own -- the same conversion `position_edit` makes, and of
         // 1.0 for the same reason: the target is pinned to `TARGET_DPI`, not because the
@@ -9445,7 +9450,7 @@ impl View {
     unsafe fn draw_find(&self, target: &ID2D1RenderTarget) {
         let panel_w = (self.client_w - self.content_dx()).max(1.0);
         let Some(brush) = self.brushes.get(&ColorRole::Surface).cloned() else { return };
-        let (px, py, pw, ph) = find_panel(panel_w);
+        let (px, py, pw, ph) = find_panel(panel_w, self.dpi);
         let r = D2D_RECT_F { left: px, top: py, right: px + pw, bottom: py + ph };
         target.FillRectangle(&r, &brush);
         // The frame is painted whole and the control covers the middle of it, so what
@@ -9454,7 +9459,7 @@ impl View {
         // a bar this small reads as a smudge rather than an edge.
         if let Some(frame) = self.frame_brush.clone() {
             let line = self.theme.base * FIND_TEXT * scale_of(self.dpi);
-            let (ex, ey, ew, eh) = find_edit(panel_w, line);
+            let (ex, ey, ew, eh) = find_edit(panel_w, line, self.dpi);
             let r = D2D_RECT_F {
                 left: ex as f32 - 1.0,
                 top: ey as f32 - 1.0,
@@ -9488,7 +9493,7 @@ impl View {
         };
         let runs = self.font.shape_runs(&text, 0..text.len(), &req, size, 0.02);
         let width: f32 = runs.iter().map(|r| r.width() * k).sum();
-        let (px, py, pw, ph) = find_panel((self.client_w - self.content_dx()).max(1.0));
+        let (px, py, pw, ph) = find_panel((self.client_w - self.content_dx()).max(1.0), self.dpi);
         // The count is set against the bar's right edge, but never so far left that
         // it runs under the box: the room reserved for it is a guess at how wide a
         // count can be, and a long one in a wide count of hits would otherwise have
@@ -10700,18 +10705,18 @@ impl View {
     /// The height of the status bar in the window as it is, which is zero when the
     /// reader has cleared it: a bar with nothing to show is not a bar.
     fn status_h(&self) -> f32 {
-        if self.status == 0 { 0.0 } else { STATUS_H }
+        if self.status == 0 { 0.0 } else { STATUS_H * unit_px(self.dpi) }
     }
 
     /// The bottom of the page area: the window's foot, less the status bar. Every
     /// viewport measurement ends here rather than at `client_h`, so the page can never
     /// be laid out under the bar or scrolled past it.
     fn content_bottom(&self) -> f32 {
-        (self.client_h - self.status_h()).max(TOPBAR_H + 1.0)
+        (self.client_h - self.status_h()).max(top_bar_height(self.dpi) + 1.0)
     }
 
     fn page_stack_layout(&self) -> PageStackLayout {
-        page_stack_layout_for(self.client_w, self.content_bottom(), self.content_dx())
+        page_stack_layout_for(self.client_w, self.content_bottom(), self.content_dx(), top_bar_height(self.dpi))
     }
 
     /// How far through the document the reader is, in whole percent.
@@ -10721,7 +10726,7 @@ impl View {
     /// number. A document that fits the window entire is 100% -- all of it is in front
     /// of the reader -- and one still being laid out measures against what it has so far.
     fn progress_percent(&self) -> u32 {
-        let view = (self.content_bottom() - TOPBAR_H).max(1.0) / scale_of(self.dpi);
+        let view = (self.content_bottom() - top_bar_height(self.dpi)).max(1.0) / scale_of(self.dpi);
         let max = max_scroll_of(self.content_h, self.theme.base, view);
         if max <= 0.0 {
             return 100;
@@ -10876,7 +10881,7 @@ impl View {
             self.content_h,
             self.theme.base,
             width,
-            (self.content_bottom() - TOPBAR_H).max(1.0),
+            (self.content_bottom() - top_bar_height(self.dpi)).max(1.0),
             self.scroll,
             self.dpi,
         )
@@ -10901,7 +10906,8 @@ impl View {
     /// already taken out. Nothing the strip lays out reaches past the right edge of it:
     /// a pill that did would be one the controls' own hit test answered for.
     fn tab_band(&self) -> (f32, f32) {
-        (TAB_FIRST_LEFT, (self.client_w - CAPTION_ZONE_W - TAB_EDGE_GAP).max(TAB_FIRST_LEFT))
+        let width = self.client_w / unit_px(self.dpi);
+        (TAB_FIRST_LEFT, (width - CAPTION_ZONE_W - TAB_EDGE_GAP).max(TAB_FIRST_LEFT))
     }
 
     /// The widths the labels ask to be, from a measurement kept until the tab list
@@ -10994,7 +11000,8 @@ impl View {
     }
 
     fn tab_at(&mut self, x: f32, y: f32) -> Option<TabId> {
-        if y >= TOPBAR_H { return None; }
+        if y >= top_bar_height(self.dpi) { return None; }
+        let x = x / unit_px(self.dpi);
         self.tab_metrics()
             .pills
             .into_iter()
@@ -11005,6 +11012,8 @@ impl View {
     /// The close zone of the hovered pill, which is the room its `×` is drawn in: the end
     /// of the pill, which is the room its label gave up for the mark, and nowhere else.
     fn tab_close_at(&mut self, x: f32, y: f32) -> Option<TabId> {
+        let scale = unit_px(self.dpi);
+        let (x, y) = (x / scale, y / scale);
         if y >= TOPBAR_H { return None; }
         let hot = self.tab_hot?;
         let pill_top = (TOPBAR_H - TAB_PILL_H) * 0.5;
@@ -11020,7 +11029,8 @@ impl View {
     /// could not show. Only ever where the layout put it, which is inside the band and so
     /// clear of the window controls.
     fn tab_overflow_at(&mut self, x: f32, y: f32) -> bool {
-        if !(0.0..TOPBAR_H).contains(&y) { return false; }
+        if !(0.0..top_bar_height(self.dpi)).contains(&y) { return false; }
+        let x = x / unit_px(self.dpi);
         self.tab_metrics()
             .overflow
             .is_some_and(|(left, width)| x >= left && x < left + width)
@@ -11037,7 +11047,8 @@ impl View {
     /// the strip's right-hand end and are the strip's own height tall, counted from
     /// the corner inwards: close, maximise, minimise.
     fn caption_button_at(&self, x: f32, y: f32) -> Option<CapBtn> {
-        caption_button_at(x, y, self.client_w)
+        let scale = unit_px(self.dpi);
+        caption_button_at(x / scale, y / scale, self.client_w / scale)
     }
 
     /// What a window control does, once its press has been kept to its release.
@@ -11062,7 +11073,7 @@ impl View {
     /// Where the panel's rows begin: under the top bar and under the search box, which
     /// sits in the panel's own top rather than over the page.
     fn tree_row_top(&self) -> f32 {
-        TOPBAR_H + TREE_SEARCH_H
+        top_bar_height(self.dpi) + TREE_SEARCH_H
     }
 
     fn tree_at(&self, x: f32, y: f32) -> Option<usize> {
@@ -11082,7 +11093,7 @@ impl View {
         let surface = self.brushes.get(&ColorRole::Sidebar).cloned();
         let muted = self.brushes.get(&ColorRole::SidebarText).cloned();
         if let Some(brush) = surface.as_ref() {
-            let rect = D2D_RECT_F { left: 0.0, top: TOPBAR_H, right: self.tree_width, bottom: self.client_h };
+            let rect = D2D_RECT_F { left: 0.0, top: top_bar_height(self.dpi), right: self.tree_width, bottom: self.client_h };
             target.FillRectangle(&rect, brush);
         }
         if self.tab_format.is_none() {
@@ -11104,6 +11115,9 @@ impl View {
     /// the room between, and the window controls at the right. Always drawn -- it is
     /// the title bar now, not an ornament on one -- whether or not a tab sits in it.
     unsafe fn draw_top_bar(&mut self, target: &ID2D1RenderTarget) {
+        let scale = unit_px(self.dpi);
+        let width = self.client_w / scale;
+        target.SetTransform(&Matrix3x2::scale(scale, scale));
         let strip = self.brushes.get(&ColorRole::TabStrip).cloned();
         let pills = self.brushes.get(&ColorRole::TabInactive).cloned();
         let hover = self.brushes.get(&ColorRole::TabHover).cloned();
@@ -11112,7 +11126,7 @@ impl View {
         let muted = self.brushes.get(&ColorRole::TabText).cloned();
         let divider = self.brushes.get(&ColorRole::Divider).cloned();
         if let Some(brush) = strip.as_ref() {
-            let rect = D2D_RECT_F { left: 0.0, top: 0.0, right: self.client_w, bottom: TOPBAR_H };
+            let rect = D2D_RECT_F { left: 0.0, top: 0.0, right: width, bottom: TOPBAR_H };
             target.FillRectangle(&rect, brush);
         }
         // The hairline between the strip and everything it governs. With it the tabs are
@@ -11121,7 +11135,7 @@ impl View {
         // them not to be -- and by default it is the resting pill, which is what the
         // window drew before it had a name for it.
         if let Some(brush) = divider.as_ref() {
-            let rect = D2D_RECT_F { left: 0.0, top: TOPBAR_H - 1.0, right: self.client_w, bottom: TOPBAR_H };
+            let rect = D2D_RECT_F { left: 0.0, top: TOPBAR_H - 1.0, right: width, bottom: TOPBAR_H };
             target.FillRectangle(&rect, brush);
         }
         if self.tab_format.is_none() {
@@ -11200,6 +11214,7 @@ impl View {
         }
         self.draw_title(target, &layout);
         self.draw_caption_buttons(target);
+        target.SetTransform(&Matrix3x2::identity());
     }
 
     /// The overflow control: how many tabs the strip could not show, and a chevron saying
@@ -11304,22 +11319,28 @@ impl View {
     /// repainted on every wheel tick and re-measuring a sentence of numbers is work a
     /// moving window cannot afford.
     unsafe fn draw_status_bar(&mut self, target: &ID2D1RenderTarget) {
-        let status_h = self.status_h();
-        if status_h <= 0.0 {
+        if self.status == 0 {
             return;
         }
-        let top = self.client_h - status_h;
+        let scale = unit_px(self.dpi);
+        target.SetTransform(&Matrix3x2::scale(scale, scale));
+        self.draw_status_bar_contents(target, self.client_w / scale, self.client_h / scale);
+        target.SetTransform(&Matrix3x2::identity());
+    }
+
+    unsafe fn draw_status_bar_contents(&mut self, target: &ID2D1RenderTarget, width: f32, height: f32) {
+        let top = height - STATUS_H;
         let strip = self.brushes.get(&ColorRole::TabStrip).cloned();
         let hairline = self.brushes.get(&ColorRole::Divider).cloned();
         let muted = self.brushes.get(&ColorRole::Muted).cloned();
         if let Some(brush) = strip.as_ref() {
-            let rect = D2D_RECT_F { left: 0.0, top, right: self.client_w, bottom: self.client_h };
+            let rect = D2D_RECT_F { left: 0.0, top, right: width, bottom: height };
             target.FillRectangle(&rect, brush);
         }
         // The hairline above the bar, the mirror of the one below the strip: with it the
         // bar is chrome resting under the page, and without it the two run together.
         if let Some(brush) = hairline.as_ref() {
-            let rect = D2D_RECT_F { left: 0.0, top, right: self.client_w, bottom: top + 1.0 };
+            let rect = D2D_RECT_F { left: 0.0, top, right: width, bottom: top + 1.0 };
             target.FillRectangle(&rect, brush);
         }
         let Some(ink) = muted else { return };
@@ -11332,8 +11353,8 @@ impl View {
         }
         // Right-aligned, because the tree panel docks at the left and the bar must not
         // run under it. The room is what the two edges leave.
-        let band_left = self.content_dx().max(0.0) + STATUS_PAD;
-        let band_right = self.client_w - STATUS_PAD;
+        let band_left = self.content_dx().max(0.0) / unit_px(self.dpi) + STATUS_PAD;
+        let band_right = width - STATUS_PAD;
         if band_right - band_left < 40.0 {
             return;
         }
@@ -11355,13 +11376,13 @@ impl View {
             self.status_label.as_ref().expect("the label was just made").clone();
         if let Some(layout) = layout.as_ref() {
             target.DrawTextLayout(
-                Vector2::new(band_right - width, top + (status_h - box_h) * 0.5),
+                Vector2::new(band_right - width, top + (STATUS_H - box_h) * 0.5),
                 layout,
                 &ink,
                 D2D1_DRAW_TEXT_OPTIONS(0),
             );
         } else if let Some(format) = self.status_format.as_ref() {
-            let rect = D2D_RECT_F { left: band_left, top, right: band_right, bottom: self.client_h };
+            let rect = D2D_RECT_F { left: band_left, top, right: band_right, bottom: height };
             target.DrawText(&wide, format, &rect, &ink, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
         }
     }
@@ -11378,7 +11399,7 @@ impl View {
         let red_pressed = self.cap_red_press_brush.clone();
         let white = self.cap_ink_brush.clone();
         for (i, btn) in CAPTION_ORDER.iter().enumerate() {
-            let (left, _, _, _) = caption_button_rect(i as f32, self.client_w);
+            let (left, _, _, _) = caption_button_rect(i as f32, self.client_w / unit_px(self.dpi));
             let cx = left + CAPTION_BTN_W * 0.5;
             let cy = TOPBAR_H * 0.5;
             let hot = self.cap_hot == Some(*btn);
@@ -11452,7 +11473,7 @@ impl View {
         let x = x - self.content_dx();
         match self.thumb_rect() {
             Some((tx, ty, _tw, th)) => {
-                let ty = ty + TOPBAR_H;
+                let ty = ty + top_bar_height(self.dpi);
                 x >= tx - 8.0 && y >= ty - 8.0 && y <= ty + th + 8.0
             }
             None => false,
@@ -11461,13 +11482,13 @@ impl View {
 
     fn scroll_to_thumb(&mut self, pointer_y: f32) {
         let Some((_, _, _, th)) = self.thumb_rect() else { return };
-        let view = (self.content_bottom() - TOPBAR_H).max(1.0);
+        let view = (self.content_bottom() - top_bar_height(self.dpi)).max(1.0);
         let max_scroll = max_scroll_of(self.content_h, self.theme.base, view / scale_of(self.dpi));
         let room = (view - th).max(1.0);
         // Where the thumb's top goes: the pointer, less how far down the thumb it
         // took hold. A drag that centres the thumb on the cursor instead moves the
         // document by the whole distance the grab was off-centre on its first tick.
-        let at = (pointer_y - TOPBAR_H - self.thumb_grab).clamp(0.0, room);
+        let at = (pointer_y - top_bar_height(self.dpi) - self.thumb_grab).clamp(0.0, room);
         self.scroll = at / room * max_scroll;
     }
 
@@ -12276,7 +12297,7 @@ impl View {
             // transform or a tall image does. The tree panel is under the same law, so
             // all of them are clipped to the viewport the two bands leave.
             target.PushAxisAlignedClip(
-                &D2D_RECT_F { left: 0.0, top: TOPBAR_H, right: self.client_w, bottom: self.content_bottom() },
+                &D2D_RECT_F { left: 0.0, top: top_bar_height(self.dpi), right: self.client_w, bottom: self.content_bottom() },
                 D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
             );
             self.draw_tree_panel(&target);
@@ -12303,7 +12324,7 @@ impl View {
             target.SetTransform(&Matrix3x2::translation(page_dx, 0.0));
             let up = scroll_paint_offset(self.scroll, self.dpi);
             let top = scroll_dip(self.scroll, self.dpi);
-            let bottom = top + (self.content_bottom() - TOPBAR_H).max(1.0);
+            let bottom = top + (self.content_bottom() - top_bar_height(self.dpi)).max(1.0);
             self.draw_document(
                 &target,
                 &self.ops,
@@ -12332,7 +12353,7 @@ impl View {
             // sign the reader has that the edge of the window can be gripped.
             if let Some((tx, ty, tw, th)) = self.thumb_rect() {
                 if let Some(brush) = self.brushes.get(&ColorRole::Muted).cloned() {
-                    let r = D2D_RECT_F { left: tx, top: ty + TOPBAR_H, right: tx + tw, bottom: ty + th + TOPBAR_H };
+                    let r = D2D_RECT_F { left: tx, top: ty + top_bar_height(self.dpi), right: tx + tw, bottom: ty + th + top_bar_height(self.dpi) };
                     target.FillRectangle(&r, &brush);
                 }
             }
@@ -12699,7 +12720,7 @@ impl View {
         // shows: a note is a reader's way of reading on where they are, and a bubble
         // that opened over the whole page would be the problem it was meant to avoid.
         let max_h = (BUBBLE_MAX_LINES * leading.cjk.max(leading.latin) * self.theme.note_size())
-            .min((self.content_bottom() - TOPBAR_H) * BUBBLE_MAX_SCREEN / k)
+            .min((self.content_bottom() - top_bar_height(self.dpi)) * BUBBLE_MAX_SCREEN / k)
             .max(self.theme.note_size());
         let View { font, theme, doc, maths, diagrams, images, path, profile, .. } = self;
         let note = doc.footnotes.get(index)?;
@@ -16642,7 +16663,7 @@ mod tests {
             assert!(cancel.load(Ordering::Relaxed), "do not keep typesetting the abandoned width during the drag");
             let mut rect = RECT::default();
             unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowRect(window.0.edit.unwrap(), &mut rect).unwrap(); }
-            assert_eq!(rect.right - rect.left, find_edit(width as f32, Theme::DESIGN_BASE * FIND_TEXT * 4.0 / 3.0).2);
+            assert_eq!(rect.right - rect.left, find_edit(width as f32, Theme::DESIGN_BASE * FIND_TEXT * 4.0 / 3.0, DPI).2);
         }
         unsafe { window.0.finish_resize(window.0.hwnd); }
         assert_eq!(window.0.layout_epoch, epoch + 1, "a heavy resize reflows once at its final width");
@@ -16915,26 +16936,26 @@ mod tests {
 
         // The bands themselves, at the page's own two edges -- which is the whole reason
         // a selection longer than the window can be finished without letting go.
-        assert_eq!(edge_scroll_step(TOPBAR_H, bottom), Some(-6.0));
-        assert_eq!(edge_scroll_step(TOPBAR_H + 19.0, bottom), Some(-6.0));
-        assert_eq!(edge_scroll_step(bottom, bottom), Some(6.0));
-        assert_eq!(edge_scroll_step(bottom - 19.0, bottom), Some(6.0));
+        assert_eq!(edge_scroll_step(TOPBAR_H, TOPBAR_H, bottom), Some(-6.0));
+        assert_eq!(edge_scroll_step(TOPBAR_H + 19.0, TOPBAR_H, bottom), Some(-6.0));
+        assert_eq!(edge_scroll_step(bottom, TOPBAR_H, bottom), Some(6.0));
+        assert_eq!(edge_scroll_step(bottom - 19.0, TOPBAR_H, bottom), Some(6.0));
 
         // Over the tab strip, into the status bar and out of the window: still scrolling,
         // and faster the further out it is -- a quarter of a point per point, four times
         // the base at the cap. The window's own top edge (y = 0) and its foot (y = client)
         // are both in the band, which is what a drag that has run off the page asks for.
-        assert_eq!(edge_scroll_step(TOPBAR_H - 10.0, bottom), Some(-8.5));
-        assert_eq!(edge_scroll_step(0.0, bottom), Some(-16.0));
-        assert_eq!(edge_scroll_step(-40.0, bottom), Some(-24.0));
-        assert_eq!(edge_scroll_step(bottom + 10.0, bottom), Some(8.5));
-        assert_eq!(edge_scroll_step(client, bottom), Some(12.0));
-        assert_eq!(edge_scroll_step(client + 200.0, bottom), Some(24.0));
+        assert_eq!(edge_scroll_step(TOPBAR_H - 10.0, TOPBAR_H, bottom), Some(-8.5));
+        assert_eq!(edge_scroll_step(0.0, TOPBAR_H, bottom), Some(-16.0));
+        assert_eq!(edge_scroll_step(-40.0, TOPBAR_H, bottom), Some(-24.0));
+        assert_eq!(edge_scroll_step(bottom + 10.0, TOPBAR_H, bottom), Some(8.5));
+        assert_eq!(edge_scroll_step(client, TOPBAR_H, bottom), Some(12.0));
+        assert_eq!(edge_scroll_step(client + 200.0, TOPBAR_H, bottom), Some(24.0));
 
         // And the middle of the page, where a drag is only being made.
-        assert_eq!(edge_scroll_step(TOPBAR_H + 20.0, bottom), None);
-        assert_eq!(edge_scroll_step(bottom - 20.0, bottom), None);
-        assert_eq!(edge_scroll_step((TOPBAR_H + bottom) / 2.0, bottom), None);
+        assert_eq!(edge_scroll_step(TOPBAR_H + 20.0, TOPBAR_H, bottom), None);
+        assert_eq!(edge_scroll_step(bottom - 20.0, TOPBAR_H, bottom), None);
+        assert_eq!(edge_scroll_step((TOPBAR_H + bottom) / 2.0, TOPBAR_H, bottom), None);
     }
 
     /// The step never falls as the pointer is taken further past either line, and never
@@ -16946,7 +16967,7 @@ mod tests {
 
         let mut last = 0.0;
         for step in 0..80 {
-            let Some(now) = edge_scroll_step(bottom + step as f32, bottom) else { continue };
+            let Some(now) = edge_scroll_step(bottom + step as f32, TOPBAR_H, bottom) else { continue };
             assert!(now >= last, "the step fell {step} points past the foot");
             assert!(now <= 24.0, "the step passed the cap {step} points past the foot");
             last = now;
@@ -16955,7 +16976,7 @@ mod tests {
 
         let mut last = 0.0;
         for step in 0..80 {
-            let Some(now) = edge_scroll_step(TOPBAR_H - step as f32, bottom) else { continue };
+            let Some(now) = edge_scroll_step(TOPBAR_H - step as f32, TOPBAR_H, bottom) else { continue };
             assert!(-now >= last, "the step fell {step} points above the head");
             last = -now;
         }
@@ -17167,7 +17188,7 @@ mod tests {
     ///
     /// Stated. Let the window be on a monitor of `dpi` and let `k = scale_of(dpi)`. A
     /// document *point* `P` is held by the display list at document pixel `Y = P * k`.
-    /// Paint lifts the list by `up = scroll * k - TOPBAR_H` and hands the
+    /// Paint lifts the list by `up = scroll * k - top_bar_height(dpi)` and hands the
     /// result to a target pinned at `TARGET_DPI`, whose unit is `u = unit_px(TARGET_DPI)`
     /// physical pixels, so `P` is painted at physical client y `(Y - up) * u`. A click is
     /// handed a physical client y, and `document_y` adds the scroll back. The two ends
@@ -17193,11 +17214,11 @@ mod tests {
         for dpi in SCALES {
             let k = scale_of(dpi);
             // The strip is the chrome offset both ends share: the first line under it is
-            // at client `TOPBAR_H`, and it is the same line a click there names.
+            // at the scaled strip height, and it is the same line a click there names.
             for scroll in [0.0, 20.0, 400.0] {
                 let up = scroll_paint_offset(scroll, dpi);
                 assert!(
-                    (document_y(TOPBAR_H, scroll, dpi) - scroll_dip(scroll, dpi)).abs() < 1e-3,
+                    (document_y(top_bar_height(dpi), scroll, dpi) - scroll_dip(scroll, dpi)).abs() < 1e-3,
                     "at {dpi} dpi the strip is not where the page starts under it"
                 );
                 for p in [0.0, 10.0, 96.5, 600.0, 2500.0] {
@@ -17232,8 +17253,8 @@ mod tests {
                 // `position_edit` carries that offset across rather than adding it to a
                 // number already in pixels, so it is asked about here too.
                 for dx in [0.0, 200.0] {
-                    let (px, py, pw, ph) = find_panel(w);
-                    let (ex, ey, ew, eh) = find_edit(w, Theme::DESIGN_BASE * FIND_TEXT * 4.0 / 3.0);
+                    let (px, py, pw, ph) = find_panel(w, dpi);
+                    let (ex, ey, ew, eh) = find_edit(w, Theme::DESIGN_BASE * FIND_TEXT * 4.0 / 3.0, dpi);
                     // Drawn: the box `draw_find` frames, which it fills a pixel proud of
                     // on every side so what shows is a line of exactly one unit.
                     let (fl, ft, fr, fb) = (ex as f32 - 1.0, ey as f32 - 1.0, (ex + ew) as f32 + 1.0, (ey + eh) as f32 + 1.0);
@@ -17270,22 +17291,24 @@ mod tests {
     /// The three must be inside the window, and must be the same place.
     #[test]
     fn the_window_controls_are_inside_the_window_and_press_where_they_are_drawn() {
-        let u = unit_px(window_target_properties().dpiX);
         for dpi in SCALES {
+            let scale = unit_px(dpi);
+            let u = unit_px(window_target_properties().dpiX) * scale;
             for client_w in [320.0, 800.0, 1280.0, 1920.0] {
+                let width = client_w / scale;
                 for (i, btn) in CAPTION_ORDER.iter().enumerate() {
-                    let (l, t, r, b) = caption_button_rect(i as f32, client_w);
+                    let (l, t, r, b) = caption_button_rect(i as f32, width);
                     assert!(
                         l * u >= -0.5 && r * u <= client_w + 0.5,
                         "at {dpi} dpi the {btn:?} control was painted at {l}..{r} in a {client_w}px window"
                     );
-                    assert!(t * u >= -0.5 && b * u <= TOPBAR_H + 0.5, "at {dpi} dpi the control left the strip");
+                    assert!(t * u >= -0.5 && b * u <= top_bar_height(dpi) + 0.5, "at {dpi} dpi the control left the strip");
                     // Every pixel of the painted rectangle presses the control painted in
                     // it -- not its centre alone, which is what a rounding seam would
                     // leave pressed.
-                    for x in (l * u).round() as i32..=((r - 1.0) * u).round() as i32 {
+                    for x in (l * u).ceil() as i32..(r * u).floor() as i32 {
                         assert_eq!(
-                            caption_button_at(x as f32 + 0.5, b * u * 0.5, client_w),
+                            caption_button_at((x as f32 + 0.5) / scale, b * u * 0.5 / scale, width),
                             Some(*btn),
                             "at {dpi} dpi the {btn:?} control is painted at {l}..{r} but {x} presses something else"
                         );
@@ -17294,7 +17317,7 @@ mod tests {
                 // And the strip ends where it is drawn to end: a pixel to the right of
                 // the last control is the window's, and answers nothing.
                 assert_eq!(
-                    caption_button_at(client_w * u + 0.5, TOPBAR_H * 0.5 * u, client_w),
+                    caption_button_at((client_w + 0.5) / scale, TOPBAR_H * 0.5, width),
                     None,
                     "at {dpi} dpi something answers past the end of the window controls"
                 );
@@ -17309,12 +17332,13 @@ mod tests {
     fn the_bands_of_the_window_are_inside_it_at_every_dpi() {
         let u = unit_px(window_target_properties().dpiX);
         for dpi in SCALES {
+            let top = top_bar_height(dpi);
             for (client_w, client_h) in [(320.0, 240.0), (800.0, 600.0), (1920.0, 1080.0)] {
-                for status in [0.0, STATUS_H] {
+                for status in [0.0, STATUS_H * unit_px(dpi)] {
                     // `View::content_bottom`, restated: the viewport ends at the top of
                     // the bar and never above the strip, even in a window too short for
                     // both of them.
-                    let bottom = (client_h - status).max(TOPBAR_H + 1.0);
+                    let bottom = (client_h - status).max(top + 1.0);
                     let inside = |l: f32, t: f32, r: f32, b: f32, what: &str| {
                         assert!(
                             l * u >= -0.5 && t * u >= -0.5 && r * u <= client_w + 0.5
@@ -17324,17 +17348,17 @@ mod tests {
                     };
                     // The strip, the bar, and the page between them: what the window
                     // draws, in the units it draws it in.
-                    inside(0.0, 0.0, client_w, TOPBAR_H, "tab strip");
+                    inside(0.0, 0.0, client_w, top, "tab strip");
                     inside(0.0, client_h - status, client_w, client_h, "status bar");
-                    inside(0.0, TOPBAR_H, client_w, bottom, "page");
+                    inside(0.0, top, client_w, bottom, "page");
                     // And the thumb, which is the reader's only grip on the edge of the
                     // window and is drawn from the same client numbers as the bands.
                     for scroll in [0.0, 500.0, 90_000.0] {
-                        let view = (bottom - TOPBAR_H).max(1.0);
+                        let view = (bottom - top).max(1.0);
                         if let Some((tx, ty, tw, th)) =
                             thumb_rect(2400.0, THUMB_BASE, client_w, view, scroll, dpi)
                         {
-                            inside(tx, ty + TOPBAR_H, tx + tw, ty + TOPBAR_H + th, "thumb");
+                            inside(tx, ty + top, tx + tw, ty + top + th, "thumb");
                         }
                     }
                 }
@@ -17521,7 +17545,7 @@ mod tests {
         for page in &pages {
             assert!(page.foot <= page.top + 400.0 + 0.01, "a line is cut in half: {page:?}");
         }
-        let layout = page_stack_layout_for(1200.0, 900.0, 0.0);
+        let layout = page_stack_layout_for(1200.0, 900.0, 0.0, TOPBAR_H);
         for (index, start) in starts.iter().copied().enumerate() {
             let window = page_content_height_for(&starts, index, 1.0, layout.content_height);
             let (top, bottom) = card_band(layout.top, window, start - layout.top);
@@ -17723,7 +17747,7 @@ mod tests {
     #[test]
     fn the_page_stack_stays_inside_the_reader_and_leaves_a_peek() {
         for (w, h, dx) in [(320.0, 480.0, 0.0), (1080.0, 800.0, 220.0)] {
-            let layout = page_stack_layout_for(w, h, dx);
+            let layout = page_stack_layout_for(w, h, dx, TOPBAR_H);
             assert!(layout.left >= dx && layout.left + layout.width <= w);
             assert!(layout.top >= TOPBAR_H);
             assert!(layout.top + layout.height < h);
@@ -17740,7 +17764,7 @@ mod tests {
         // edge stay paper -- grow it past a line and the text there is worth reading,
         // which is a different design and has to be argued for rather than inherited.
         for (w, h, dx) in [(320.0, 480.0, 0.0), (1100.0, 1000.0, 0.0), (1920.0, 1080.0, 260.0)] {
-            let layout = page_stack_layout_for(w, h, dx);
+            let layout = page_stack_layout_for(w, h, dx, TOPBAR_H);
             let edge = h - (layout.top + layout.height + layout.gap);
             assert!(edge > 0.0 && edge < 24.0, "the window shows {edge}px of the next page");
         }
@@ -17792,15 +17816,15 @@ mod tests {
     /// window: where it goes, and what it says when it is there.
     #[test]
     fn the_bar_leaves_the_thumb_outside_it_and_the_count_inside_it() {
-        let (px, py, pw, ph) = find_panel(1080.0);
+        let (px, py, pw, ph) = find_panel(1080.0, DPI);
         // The reader has to be able to grip the scroll with the bar up -- it appeared
         // because they pressed a key, not because they asked for something to lean on.
         let (tx, _, track, _) = thumb_rect(2400.0, THUMB_BASE, 1080.0, 800.0, 0.0, DPI).unwrap();
         assert!(px + pw <= tx, "the bar is over the thumb's track: {} > {}", px + pw, tx);
-        assert!(!in_find_panel(tx + track / 2.0, py + ph / 2.0, 1080.0), "and the grip is still a press");
+        assert!(!in_find_panel(tx + track / 2.0, py + ph / 2.0, 1080.0, DPI), "and the grip is still a press");
         // The box sits inside the panel, with the count's room left at its right -- in
         // the panel's own units, which are the only ones the two of them share.
-        let (ex, ey, ew, eh) = find_edit(1080.0, Theme::DESIGN_BASE * FIND_TEXT * 4.0 / 3.0);
+        let (ex, ey, ew, eh) = find_edit(1080.0, Theme::DESIGN_BASE * FIND_TEXT * 4.0 / 3.0, DPI);
         assert!(ex as f32 >= px - 1.0, "the box left the bar: {ex}");
         assert!((ex + ew) as f32 <= (px + pw - FIND_COUNT) + 1.0, "the box took the count's room");
         assert!(ey as f32 >= py - 1.0 && (ey + eh) as f32 <= (py + ph) + 1.0);
@@ -17817,10 +17841,10 @@ mod tests {
     fn the_box_lands_inside_the_window_the_manager_will_place_it_in() {
         let k = unit_px(window_target_properties().dpiX);
         for w in [640.0, 1080.0, 1920.0] {
-            let (ex, ey, ew, eh) = find_edit(w, Theme::DESIGN_BASE * FIND_TEXT * 4.0 / 3.0);
+            let (ex, ey, ew, eh) = find_edit(w, Theme::DESIGN_BASE * FIND_TEXT * 4.0 / 3.0, DPI);
             assert!((ex as f32 + ew as f32) * k <= w + 1.0, "the box went over the edge at {w}px");
             assert!(
-                (ey as f32 + eh as f32) * k <= FIND_TOP + FIND_H + 1.0,
+                (ey as f32 + eh as f32) * k <= find_panel(w, DPI).1 + FIND_H + 1.0,
                 "and the box left the bar's own height"
             );
         }
@@ -17829,9 +17853,9 @@ mod tests {
     #[test]
     fn a_window_narrower_than_the_bar_narrows_it_rather_than_losing_it() {
         for w in [180.0, 320.0, 1080.0] {
-            let (px, _, pw, _) = find_panel(w);
+            let (px, _, pw, _) = find_panel(w, DPI);
             assert!(px >= 0.0 && px + pw <= w, "the bar left the window at {w}px: {px}+{pw}");
-            let (ex, _, ew, _) = find_edit(w, Theme::DESIGN_BASE * FIND_TEXT * 4.0 / 3.0);
+            let (ex, _, ew, _) = find_edit(w, Theme::DESIGN_BASE * FIND_TEXT * 4.0 / 3.0, DPI);
             assert!(ew > 40, "and left nothing to type into at {w}px");
             assert!((ex + ew) as f32 <= w + 1.0, "the box went over the edge at {w}px");
         }
@@ -17843,18 +17867,18 @@ mod tests {
     /// starts reading as somewhere a thing has been typed.
     #[test]
     fn the_box_is_taller_than_the_line_it_holds() {
-        let (_, _, _, eh) = find_edit(1080.0, Theme::DESIGN_BASE * FIND_TEXT * 4.0 / 3.0);
+        let (_, _, _, eh) = find_edit(1080.0, Theme::DESIGN_BASE * FIND_TEXT * 4.0 / 3.0, DPI);
         let line = Theme::DESIGN_BASE * FIND_TEXT * 4.0 / 3.0;
         assert!(eh as f32 >= line + 6.0, "the box is {eh}px for a {line:.1}px line");
     }
 
     #[test]
     fn a_press_on_the_bar_does_not_mark_the_page_under_it() {
-        let (px, py, pw, ph) = find_panel(1080.0);
-        assert!(in_find_panel(px + 4.0, py + 2.0, 1080.0));
-        assert!(in_find_panel(px + pw - 4.0, py + ph - 2.0, 1080.0));
-        assert!(!in_find_panel(px + pw / 2.0, py + ph + 4.0, 1080.0), "a line below is the reader's own");
-        assert!(!in_find_panel(px - 4.0, py + 2.0, 1080.0));
+        let (px, py, pw, ph) = find_panel(1080.0, DPI);
+        assert!(in_find_panel(px + 4.0, py + 2.0, 1080.0, DPI));
+        assert!(in_find_panel(px + pw - 4.0, py + ph - 2.0, 1080.0, DPI));
+        assert!(!in_find_panel(px + pw / 2.0, py + ph + 4.0, 1080.0, DPI), "a line below is the reader's own");
+        assert!(!in_find_panel(px - 4.0, py + 2.0, 1080.0, DPI));
     }
 
     #[test]
