@@ -2336,6 +2336,10 @@ fn shortened_tab_title<'a>(title: &str, peers: impl Iterator<Item = &'a str>, ro
     format!("…{}", &title[at..])
 }
 
+fn fitted_tab_width(room: f32) -> u32 {
+    room.floor().max(0.0) as u32
+}
+
 /// What the strip shows now that the room it has has been taken into account.
 ///
 /// One answer for the painter and the pointer both, and a pure function of the widths
@@ -11059,10 +11063,8 @@ impl View {
             .iter()
             .filter_map(|(id, _, _, room)| {
                 let asked = labels.iter().find(|label| label.id == *id)?.width;
-                // A half pixel of slack, so a pill laid out at exactly the room its label
-                // was measured in is not shaped a second time for nothing.
-                (room + 0.5 < asked - 2.0 * TAB_PAD_X || asked >= TAB_MAX_W - 0.5)
-                    .then_some((*id, room.round().max(0.0) as u32))
+                (room + 0.01 < asked - 2.0 * TAB_PAD_X || asked >= TAB_MAX_W - 0.5)
+                    .then_some((*id, fitted_tab_width(*room)))
             })
             .collect();
         if self.tab_fitted.as_ref().is_some_and(|(key, _)| *key == needed) {
@@ -11094,7 +11096,7 @@ impl View {
         if let Some((key, labels)) = self.tab_fitted.as_ref() {
             let fitted = key
                 .iter()
-                .position(|(fitted, was_room)| *fitted == id && (*was_room as f32 - room).abs() < 0.5);
+                .position(|(fitted, was_room)| *fitted == id && *was_room == fitted_tab_width(room));
             if let Some(index) = fitted {
                 return labels.get(index).cloned();
             }
@@ -11285,18 +11287,10 @@ impl View {
             self.tab_metrics()
         };
         let active = (!empty).then(|| self.workspace.tabs.active().id);
-        // The labels are taken out of the caches before anything is drawn, so the loop
-        // below borrows nothing from the view that a brush lookup has to share.
-        let shown: Vec<(f32, f32, bool, bool, Option<TabLabel>)> = layout
-            .pills
-            .iter()
-            .map(|(id, left, width, room)| {
-                (*left, *width, self.tab_hot == Some(*id), active == Some(*id), self.tab_label(*id, *room))
-            })
-            .collect();
         let overflow = layout.overflow.map(|(left, width)| (left, width, layout.hidden()));
         let pill_top = (TOPBAR_H - TAB_PILL_H) * 0.5;
-        for (left, width, hot, on, label) in shown {
+        for &(id, left, width, room) in &layout.pills {
+            let (hot, on) = (self.tab_hot == Some(id), active == Some(id));
             let pill = D2D1_ROUNDED_RECT {
                 rect: D2D_RECT_F { left, top: pill_top, right: left + width, bottom: pill_top + TAB_PILL_H },
                 radiusX: TAB_PILL_H * 0.5,
@@ -11307,26 +11301,28 @@ impl View {
                 target.FillRoundedRectangle(&pill, brush);
             }
             let ink = if on { on_accent.clone() } else { muted.clone() };
-            let Some(label) = label else { continue };
+            let Some(label) = self.tab_label(id, room) else { continue };
+            let text_rect = D2D_RECT_F {
+                left: left + TAB_PAD_X,
+                top: pill_top,
+                right: left + TAB_PAD_X + room,
+                bottom: pill_top + TAB_PILL_H,
+            };
             // The label from the layout the measurement already shaped, so a repaint
             // neither re-shapes nor re-measures a file name. A pill the strip had to
             // narrow brings the label shaped for the room it was given instead: a name
             // that does not fit is cut with an ellipsis, never run under its neighbour.
             if let (Some(layout), Some(brush)) = (label.layout.as_ref(), ink.as_ref()) {
+                target.PushAxisAlignedClip(&text_rect, D2D1_ANTIALIAS_MODE_ALIASED);
                 target.DrawTextLayout(
                     Vector2::new(left + TAB_PAD_X, pill_top + (TAB_PILL_H - label.box_h) * 0.5),
                     layout,
                     brush,
                     D2D1_DRAW_TEXT_OPTIONS(0),
                 );
+                target.PopAxisAlignedClip();
             } else if let (Some(format), Some(brush)) = (format.as_ref(), ink.as_ref()) {
                 let text = utf16(&label.title);
-                let text_rect = D2D_RECT_F {
-                    left: left + TAB_PAD_X,
-                    top: pill_top,
-                    right: left + TAB_PAD_X + label.width,
-                    bottom: pill_top + TAB_PILL_H,
-                };
                 target.DrawText(&text, format, &text_rect, brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
             }
             // The close button, while the pointer holds the pill: a control that shows
@@ -16544,6 +16540,22 @@ mod tests {
     use super::*;
 
     struct ResizeView(Box<View>);
+
+    #[test]
+    fn a_tab_with_half_a_pixel_of_label_room_uses_its_fitted_title() {
+        let (mut view, _) = new_view(None, Vec::new(), None).unwrap();
+        let (first, _) = view.workspace.open_file(FileRef::new("C:/Tests/自学复习提纲第01章.md", 1), TabKind::Pinned);
+        view.workspace.open_file(FileRef::new("C:/Tests/自学复习提纲第02章.md", 2), TabKind::Pinned);
+        view.tab_widths();
+        let layout = TabLayout {
+            pills: vec![(first, 8.0, 129.5, 107.5)],
+            hidden_left: 0, hidden_right: 0, overflow: None,
+        };
+        view.fit_labels(&layout);
+        let label = view.tab_label(first, 107.5).unwrap();
+        assert_eq!(label.title, "…01章.md");
+        assert!(unsafe { label.layout.unwrap().GetMaxWidth() } <= 107.5);
+    }
 
     #[test]
     fn the_workspace_tree_scrolls_to_the_last_row_and_hits_only_visible_entries() {
