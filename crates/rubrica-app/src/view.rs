@@ -10982,15 +10982,12 @@ impl View {
             })
     }
     fn thumb_rect(&self) -> Option<(f32, f32, f32, f32)> {
-        // The thumb is drawn in window coordinates, so the width it is placed
-        // against is the content area's rather than the client's: with the
-        // workspace tree open, the client runs a tree's width further right
-        // than the edge the thumb has to sit against.
-        let width = (self.client_w - self.content_dx()).max(1.0);
+        // The reading pane starts after the tree and still ends at the right side
+        // of the window. Both paint and hit testing use client coordinates here.
         thumb_rect(
             self.content_h,
             self.theme.base,
-            width,
+            self.client_w,
             (self.content_bottom() - top_bar_height(self.dpi)).max(1.0),
             self.scroll,
             self.dpi,
@@ -11600,7 +11597,6 @@ impl View {
 
     fn thumb_hit(&self, x: f32, y: f32) -> bool {
         if self.reading_mode == ReadingMode::Stack { return false; }
-        let x = x - self.content_dx();
         match self.thumb_rect() {
             Some((tx, ty, _tw, th)) => {
                 let ty = ty + top_bar_height(self.dpi);
@@ -16555,6 +16551,23 @@ mod tests {
         let label = view.tab_label(first, 107.5).unwrap();
         assert_eq!(label.title, "…01章.md");
         assert!(unsafe { label.layout.unwrap().GetMaxWidth() } <= 107.5);
+    }
+
+    #[test]
+    fn docking_the_workspace_tree_keeps_the_thumb_and_its_hit_area_at_the_right_edge() {
+        let (mut view, _) = new_view(None, Vec::new(), None).unwrap();
+        view.client_w = 1140.0;
+        view.client_h = 780.0;
+        view.content_h = 1800.0;
+        view.dpi = 144.0;
+        let before = view.thumb_rect().unwrap();
+        view.tree_visible = true;
+        let (x, y, width, height) = view.thumb_rect().unwrap();
+        assert_eq!(x, before.0);
+        assert!(x >= view.content_dx() + reading_right(view.client_w - view.content_dx()));
+        let mid = y + height * 0.5 + top_bar_height(view.dpi);
+        assert!(view.thumb_hit(x + width * 0.5, mid));
+        assert!(!view.thumb_hit(x - view.tree_width + width * 0.5, mid));
     }
 
     #[test]
