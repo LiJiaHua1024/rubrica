@@ -7073,8 +7073,12 @@ impl View {
     /// translated into document pixels the same way [`View::hot_at`] translates.
     fn caret_under(&self, x: f32, y: f32) -> Caret {
         let Some((x, y)) = self.page_point(x, y) else { return Caret { line: 0, ch: 0 } };
-        let shift = self.shift_at(x, y);
-        caret_at(&self.sel_index, x - shift, y)
+        caret_at(&self.sel_index, self.unpan_x(x, y), y)
+    }
+
+    fn unpan_x(&self, x: Pt, y: Pt) -> Pt {
+        let before_pan = x + self.wide_offset;
+        x - self.shift_at(before_pan, y)
     }
 
     /// The cell under a pointer position given in client pixels, as the grid it belongs
@@ -7087,7 +7091,7 @@ impl View {
     /// at, which is where its prose is hit too.
     fn cell_under(&self, x: f32, y: f32) -> Option<(usize, usize, usize)> {
         let (x, y) = self.page_point(x, y)?;
-        let at = crate::cells::cell_at(&self.cells, x, y)?;
+        let at = crate::cells::cell_at(&self.cells, self.unpan_x(x, y), y)?;
         crate::cells::grid_of(&self.cells, at)
     }
 
@@ -13084,15 +13088,15 @@ impl View {
         }
         // A marked rectangle of cells is marked cell by cell, the way a spreadsheet marks
         // one: the band across a row would run through the columns either side of it, and
-        // through whatever prose stands beside the table. The shift a bidi line's
-        // selection needs is not applied here -- a cell's box is where the column is,
-        // whichever way its own text runs.
+        // through whatever prose stands beside the table. A cell uses the same pan
+        // offset as its grid.
         if let Some(rect) = self.cell_rect {
             if let (Some(brush), Some(span)) = (self.sel_brush.clone(), crate::cells::grid_at(&self.cells, rect.grid)) {
                 for (x, y, w, h) in crate::cells::rects(&self.cells, &span, &rect.rect()) {
                     if y + h < top || y > bottom {
                         continue;
                     }
+                    let x = x + self.shift_at(x, y);
                     let r = D2D_RECT_F { left: x, top: y - up, right: x + w, bottom: y + h - up };
                     target.FillRectangle(&r, &brush);
                 }
@@ -16640,6 +16644,21 @@ mod tests {
         let (x, y, width, _) = selection_rects(&view.sel_index, hit)[0];
         assert!(x > view.client_w && view.wide_offset > 0.0);
         assert!(x + view.shift_at(x, y) + width < view.client_w);
+    }
+
+    #[test]
+    fn clicks_in_a_panned_table_reach_the_drawn_cell() {
+        let source = "| A | B | C |\n| --- | --- | --- |\n| `secondOrderConstraintCoefficient` | `integratorPrecisionToleranceConstant` | needle |\n";
+        let mut window = ResizeView::new(source);
+        window.resize(400, 500);
+        window.0.relayout();
+        window.0.apply_find("needle", true);
+        let view = &window.0;
+        let cell = view.cells.iter().find(|cell| cell.text == "needle").unwrap();
+        let (x, y) = (cell.x + cell.w * 0.5, cell.y + cell.h * 0.5);
+        let (cx, cy) = view.client_point(x + view.shift_at(x, y), y).unwrap();
+        assert!(cx < view.client_w);
+        assert_eq!(view.cell_under(cx, cy), Some((0, 1, 2)));
     }
 
     /// Dense hits are the case the current one has to survive: with a dozen matches in
