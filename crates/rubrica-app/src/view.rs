@@ -10242,12 +10242,13 @@ fn layout_block(
     // the normal line-break plan overflows.
     opts.tight_box = b.kind == BlockKind::Code;
     opts.hanging_punctuation = theme.hanging_punctuation_em * size;
+    let indent_room = (column - size).max(0.0);
     opts.par_indent = if b.kind == BlockKind::Paragraph && hang == 0.0 {
-        theme.first_line_indent_em * size
+        (theme.first_line_indent_em * size).min(indent_room)
     } else { 0.0 };
     // Every line but the first stands back by the marker's own width, so the marker
     // hangs in the margin it clears instead of shoving the body along.
-    opts.hang_indent = hang;
+    opts.hang_indent = hang.min(indent_room);
 
     // The paragraph under measurement, opened so that each word's width is looked
     // up by the paragraph's address instead of by hashing the whole of it.
@@ -10292,7 +10293,7 @@ fn layout_block(
         // Where this line starts. A line under a hanging marker begins at the marker's
         // right edge, which is the space [`Blk::hang`] bought it; the first line begins
         // at the block's own left, where the marker sits.
-        let line_left = left + if line.first { opts.par_indent } else { hang };
+        let line_left = left + if line.first { opts.par_indent } else { opts.hang_indent };
         // How far each clickable range reaches along this line, if it reaches at all.
         // Mixed-direction links may occupy several disjoint rectangles on one line.
         let mut hit: Vec<Vec<(Pt, Pt)>> = vec![Vec::new(); actions.len()];
@@ -15725,9 +15726,10 @@ pub fn build_in_chunks(
     sink: &mut dyn LayoutSink,
 ) {
     let k = scale_of(dpi);
-    let margin = theme.base * MARGIN_EM;
-    let client_pt = client_w / k;
-    let avail = (client_pt - margin * 2.0).max(theme.base * 6.0);
+    let client_pt = (client_w / k).max(1.0);
+    // Keep most of a narrow viewport available to the text even at high zoom.
+    let margin = (theme.base * MARGIN_EM).min(client_pt * 0.15);
+    let avail = client_pt - margin * 2.0;
     let column = (theme.max_measure_em * theme.base).min(avail);
     // The measure is capped so a wide window does not produce a 90-character
     // line; the leftover has to go somewhere, and equal margins keep the page
@@ -15999,7 +16001,8 @@ pub fn build_in_chunks(
             // Every point a block is run in from the margin is a point it has to give back
             // at the right: a nested list or a quotation that kept the page's whole measure
             // would end its lines out past the text standing beside it.
-            let inner = (column - (left - base_left)).max(size * 4.0);
+            left = left.min(base_left + (column - size * 3.0).max(0.0));
+            let inner = column - (left - base_left);
             // A displayed equation is the only thing on its line, and an equation on its
             // own is centred rather than run in to the margin: the prose around it is
             // justified, so a short line starting at the left edge reads as a line that
@@ -19234,6 +19237,20 @@ mod tests {
         assert!(page.sel.iter().flat_map(|line| &line.ends).all(|&x| x <= right + 0.1));
         assert_eq!(page.sel.iter().flat_map(|line| &line.chars).filter(|c| c.is_ascii_digit()).count(), n.len() * 3);
         assert_eq!(page.hyphens.marks, 0);
+    }
+
+    #[test]
+    fn zoomed_chinese_prose_and_quotes_fit_a_narrow_pane() {
+        let mut font = FontEngine::new().expect("DirectWrite");
+        let mut theme = Theme::default();
+        theme.set_zoom(Zoom::nearest_percent(207.0));
+        let doc = Document::parse("这是用来观察窄栏中文换行的一段普通文字。\n\n> > 这是引用里的一段中文正文。\n");
+        let mut math = MathStore::new();
+        let mut diagrams = DiagramStore::new();
+        let mut objects = Objects::new(None, None, &mut math, &mut diagrams);
+        let page = build_ops(&mut font, &theme, &doc, 280.0, 96.0, &mut objects, None);
+        assert!((page.left + page.column) * scale_of(96.0) <= 280.0);
+        assert!(page.sel.iter().flat_map(|line| &line.ends).all(|&x| x < 280.0));
     }
 
     #[test]
