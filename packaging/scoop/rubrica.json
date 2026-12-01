@@ -6,7 +6,7 @@
   "architecture": {
     "64bit": {
       "url": "https://github.com/LiJiaHua1024/rubrica/releases/download/v0.11.0/rubrica-v0.11.0-win-x64.zip",
-      "hash": "REPLACE_WITH_RELEASE_SHA256"
+      "hash": "1e31dcf8614f92e9f18bcc79b7b5f087441475cda8b017f76b87f323d5d5e528"
     }
   },
   "bin": "rubrica-app.exe",
