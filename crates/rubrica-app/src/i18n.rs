@@ -156,6 +156,10 @@ pub enum Key {
     MenuReadingMode,
     MenuContinuousScroll,
     MenuPageStack,
+    MenuTwoPageSpread,
+    MenuMarginOutline,
+    MenuSidenotes,
+    MenuPaperFrame,
     MenuPreviousPage,
     MenuNextPage,
 
@@ -169,6 +173,7 @@ pub enum Key {
     MeasureNarrow,
     MeasureNormal,
     MeasureWide,
+    MeasureExtraWide,
     PresetDefault,
     PresetBook,
 
@@ -381,6 +386,10 @@ fn translate_en(key: Key) -> &'static str {
         Key::MenuReadingMode => "Reading mode",
         Key::MenuContinuousScroll => "Continuous scroll",
         Key::MenuPageStack => "Page stack",
+        Key::MenuTwoPageSpread => "Two-page spread",
+        Key::MenuMarginOutline => "Margin outline",
+        Key::MenuSidenotes => "Margin footnotes",
+        Key::MenuPaperFrame => "Paper frame",
         Key::MenuPreviousPage => "Previous page",
         Key::MenuNextPage => "Next page",
 
@@ -394,6 +403,7 @@ fn translate_en(key: Key) -> &'static str {
         Key::MeasureNarrow => "Narrow",
         Key::MeasureNormal => "Normal",
         Key::MeasureWide => "Wide",
+        Key::MeasureExtraWide => "Extra wide",
         Key::PresetDefault => "Default",
         Key::PresetBook => "Book",
 
@@ -560,6 +570,10 @@ fn translate_zh_cn(key: Key) -> &'static str {
         Key::MenuReadingMode => "阅读模式",
         Key::MenuContinuousScroll => "连续滚动",
         Key::MenuPageStack => "页面叠放",
+        Key::MenuTwoPageSpread => "双页对开",
+        Key::MenuMarginOutline => "页边目录",
+        Key::MenuSidenotes => "页边旁注",
+        Key::MenuPaperFrame => "纸面收框",
         Key::MenuPreviousPage => "上一页",
         Key::MenuNextPage => "下一页",
 
@@ -573,6 +587,7 @@ fn translate_zh_cn(key: Key) -> &'static str {
         Key::MeasureNarrow => "窄栏",
         Key::MeasureNormal => "标准",
         Key::MeasureWide => "宽栏",
+        Key::MeasureExtraWide => "超宽栏",
         Key::PresetDefault => "默认",
         Key::PresetBook => "书籍",
 
@@ -739,6 +754,10 @@ fn translate_zh_tw(key: Key) -> &'static str {
         Key::MenuReadingMode => "閱讀模式",
         Key::MenuContinuousScroll => "連續捲動",
         Key::MenuPageStack => "頁面堆疊",
+        Key::MenuTwoPageSpread => "雙頁對開",
+        Key::MenuMarginOutline => "頁邊目錄",
+        Key::MenuSidenotes => "頁邊旁註",
+        Key::MenuPaperFrame => "紙面收框",
         Key::MenuPreviousPage => "上一頁",
         Key::MenuNextPage => "下一頁",
 
@@ -752,6 +771,7 @@ fn translate_zh_tw(key: Key) -> &'static str {
         Key::MeasureNarrow => "窄欄",
         Key::MeasureNormal => "標準",
         Key::MeasureWide => "寬欄",
+        Key::MeasureExtraWide => "超寬欄",
         Key::PresetDefault => "預設",
         Key::PresetBook => "書籍",
 
@@ -918,6 +938,10 @@ fn translate_ja(key: Key) -> &'static str {
         Key::MenuReadingMode => "閲覧モード",
         Key::MenuContinuousScroll => "連続スクロール",
         Key::MenuPageStack => "ページスタック",
+        Key::MenuTwoPageSpread => "見開き表示",
+        Key::MenuMarginOutline => "余白の目次",
+        Key::MenuSidenotes => "傍注",
+        Key::MenuPaperFrame => "紙面フレーム",
         Key::MenuPreviousPage => "前のページ",
         Key::MenuNextPage => "次のページ",
 
@@ -931,6 +955,7 @@ fn translate_ja(key: Key) -> &'static str {
         Key::MeasureNarrow => "狭い",
         Key::MeasureNormal => "標準",
         Key::MeasureWide => "広い",
+        Key::MeasureExtraWide => "特広",
         Key::PresetDefault => "既定",
         Key::PresetBook => "書籍",
 
@@ -1097,6 +1122,10 @@ fn translate_ko(key: Key) -> &'static str {
         Key::MenuReadingMode => "읽기 모드",
         Key::MenuContinuousScroll => "연속 스크롤",
         Key::MenuPageStack => "페이지 스택",
+        Key::MenuTwoPageSpread => "두 페이지 펼침",
+        Key::MenuMarginOutline => "여백 목차",
+        Key::MenuSidenotes => "여백 각주",
+        Key::MenuPaperFrame => "종이 프레임",
         Key::MenuPreviousPage => "이전 페이지",
         Key::MenuNextPage => "다음 페이지",
 
@@ -1110,6 +1139,7 @@ fn translate_ko(key: Key) -> &'static str {
         Key::MeasureNarrow => "좁게",
         Key::MeasureNormal => "보통",
         Key::MeasureWide => "넓게",
+        Key::MeasureExtraWide => "매우 넓게",
         Key::PresetDefault => "기본값",
         Key::PresetBook => "서적",
 
@@ -1276,6 +1306,10 @@ fn translate_fr(key: Key) -> &'static str {
         Key::MenuReadingMode => "Mode de lecture",
         Key::MenuContinuousScroll => "Défilement continu",
         Key::MenuPageStack => "Pile de pages",
+        Key::MenuTwoPageSpread => "Double page",
+        Key::MenuMarginOutline => "Plan dans la marge",
+        Key::MenuSidenotes => "Notes en marge",
+        Key::MenuPaperFrame => "Cadre papier",
         Key::MenuPreviousPage => "Page précédente",
         Key::MenuNextPage => "Page suivante",
 
@@ -1289,6 +1323,7 @@ fn translate_fr(key: Key) -> &'static str {
         Key::MeasureNarrow => "Étroit",
         Key::MeasureNormal => "Normal",
         Key::MeasureWide => "Large",
+        Key::MeasureExtraWide => "Très large",
         Key::PresetDefault => "Par défaut",
         Key::PresetBook => "Livre",
 
@@ -1455,6 +1490,10 @@ fn translate_de(key: Key) -> &'static str {
         Key::MenuReadingMode => "Lesemodus",
         Key::MenuContinuousScroll => "Fortlaufendes Scrollen",
         Key::MenuPageStack => "Seitenstapel",
+        Key::MenuTwoPageSpread => "Doppelseite",
+        Key::MenuMarginOutline => "Randgliederung",
+        Key::MenuSidenotes => "Randnotizen",
+        Key::MenuPaperFrame => "Papierrahmen",
         Key::MenuPreviousPage => "Vorherige Seite",
         Key::MenuNextPage => "Nächste Seite",
 
@@ -1468,6 +1507,7 @@ fn translate_de(key: Key) -> &'static str {
         Key::MeasureNarrow => "Schmal",
         Key::MeasureNormal => "Normal",
         Key::MeasureWide => "Breit",
+        Key::MeasureExtraWide => "Sehr breit",
         Key::PresetDefault => "Standard",
         Key::PresetBook => "Buch",
 
@@ -1634,6 +1674,10 @@ fn translate_es(key: Key) -> &'static str {
         Key::MenuReadingMode => "Modo de lectura",
         Key::MenuContinuousScroll => "Desplazamiento continuo",
         Key::MenuPageStack => "Pila de páginas",
+        Key::MenuTwoPageSpread => "Doble página",
+        Key::MenuMarginOutline => "Esquema al margen",
+        Key::MenuSidenotes => "Notas al margen",
+        Key::MenuPaperFrame => "Marco de papel",
         Key::MenuPreviousPage => "Página anterior",
         Key::MenuNextPage => "Página siguiente",
 
@@ -1647,6 +1691,7 @@ fn translate_es(key: Key) -> &'static str {
         Key::MeasureNarrow => "Estrecho",
         Key::MeasureNormal => "Normal",
         Key::MeasureWide => "Ancho",
+        Key::MeasureExtraWide => "Muy ancho",
         Key::PresetDefault => "Predeterminado",
         Key::PresetBook => "Libro",
 
@@ -1813,6 +1858,10 @@ fn translate_ru(key: Key) -> &'static str {
         Key::MenuReadingMode => "Режим чтения",
         Key::MenuContinuousScroll => "Непрерывная прокрутка",
         Key::MenuPageStack => "Стопка страниц",
+        Key::MenuTwoPageSpread => "Разворот",
+        Key::MenuMarginOutline => "Оглавление на полях",
+        Key::MenuSidenotes => "Заметки на полях",
+        Key::MenuPaperFrame => "Рамка страницы",
         Key::MenuPreviousPage => "Предыдущая страница",
         Key::MenuNextPage => "Следующая страница",
 
@@ -1826,6 +1875,7 @@ fn translate_ru(key: Key) -> &'static str {
         Key::MeasureNarrow => "Узкий",
         Key::MeasureNormal => "Стандартный",
         Key::MeasureWide => "Широкий",
+        Key::MeasureExtraWide => "Очень широкий",
         Key::PresetDefault => "По умолчанию",
         Key::PresetBook => "Книга",
 
@@ -1992,6 +2042,10 @@ fn translate_it(key: Key) -> &'static str {
         Key::MenuReadingMode => "Modalità lettura",
         Key::MenuContinuousScroll => "Scorrimento continuo",
         Key::MenuPageStack => "Pila di pagine",
+        Key::MenuTwoPageSpread => "Doppia pagina",
+        Key::MenuMarginOutline => "Indice a margine",
+        Key::MenuSidenotes => "Note a margine",
+        Key::MenuPaperFrame => "Cornice pagina",
         Key::MenuPreviousPage => "Pagina precedente",
         Key::MenuNextPage => "Pagina successiva",
 
@@ -2005,6 +2059,7 @@ fn translate_it(key: Key) -> &'static str {
         Key::MeasureNarrow => "Stretto",
         Key::MeasureNormal => "Normale",
         Key::MeasureWide => "Largo",
+        Key::MeasureExtraWide => "Molto largo",
         Key::PresetDefault => "Predefinito",
         Key::PresetBook => "Libro",
 
@@ -2171,6 +2226,10 @@ fn translate_pt(key: Key) -> &'static str {
         Key::MenuReadingMode => "Modo de leitura",
         Key::MenuContinuousScroll => "Rolagem contínua",
         Key::MenuPageStack => "Pilha de páginas",
+        Key::MenuTwoPageSpread => "Página dupla",
+        Key::MenuMarginOutline => "Sumário na margem",
+        Key::MenuSidenotes => "Notas na margem",
+        Key::MenuPaperFrame => "Moldura de papel",
         Key::MenuPreviousPage => "Página anterior",
         Key::MenuNextPage => "Próxima página",
 
@@ -2184,6 +2243,7 @@ fn translate_pt(key: Key) -> &'static str {
         Key::MeasureNarrow => "Estreito",
         Key::MeasureNormal => "Normal",
         Key::MeasureWide => "Largo",
+        Key::MeasureExtraWide => "Muito largo",
         Key::PresetDefault => "Padrão",
         Key::PresetBook => "Livro",
 
@@ -2568,6 +2628,7 @@ pub fn measure_label(lang: Language, index: usize) -> &'static str {
         0 => t(lang, Key::MeasureNarrow),
         1 => t(lang, Key::MeasureNormal),
         2 => t(lang, Key::MeasureWide),
+        3 => t(lang, Key::MeasureExtraWide),
         _ => "",
     }
 }

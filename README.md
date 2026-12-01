@@ -65,7 +65,7 @@ Download `rubrica-windows-x64` from a run's Artifacts section. GitHub retains it
 A release is one archive:
 
 ```
-rubrica-v0.11.0-win-x64.zip
+rubrica-v0.12.0-win-x64.zip
   rubrica-app.exe          the reader
   install.ps1              one step: files, Start Menu shortcut, PATH, the uninstaller
   uninstall.ps1            removes exactly what install.ps1 created
@@ -112,27 +112,27 @@ rubrica-app --check-update --update-source .\channel.json  # or a file of your o
 ```
 
 ```
-current      : 0.11.0
-latest       : 0.11.1
+current      : 0.12.0
+latest       : 0.12.1
 has newer    : yes
 channel      : stable (pre-releases skipped)
 source       : ...\update-channel.json
 file channel : stable
 notes        : Fix a table rule that doubled on a continued header
 notes        : Faster start on a very large book
-url          : https://github.com/LiJiaHua1024/rubrica/releases/tag/v0.11.1
+url          : https://github.com/LiJiaHua1024/rubrica/releases/tag/v0.12.1
 ```
 
-The file is `{"version": "0.11.1", "channel": "stable", "notes": ["…"], "url": "…"}`, of which
+The file is `{"version": "0.12.1", "channel": "stable", "notes": ["…"], "url": "…"}`, of which
 only `version` is required. Versions are ordered by precedence rather than as strings, so
 `1.2.3-rc.1` is older than `1.2.3` and `1.2` is the same version as `1.2.0`. A candidate the
 channel skips is reported rather than offered:
 
 ```
-latest       : 0.11.1-rc.1
+latest       : 0.12.1-rc.1
 has newer    : no
 channel      : stable (pre-releases skipped)
-skipped      : 0.11.1-rc.1 is a pre-release, and this channel skips those
+skipped      : 0.12.1-rc.1 is a pre-release, and this channel skips those
 ```
 
 The same comparison is on the reader's menu: **Check for Updates** says what the check found,
@@ -259,16 +259,18 @@ the start page (**Start page** in the menu) lists the three groups -- recent doc
 recent folders and the shelf -- as a page of its own, whose document rows open what they
 name. TXT files keep chapter boundaries and lay out the active
 chapter window, with `Ctrl+Alt+Up/Down` for chapter navigation. `Ctrl+3` switches
-source view, `Ctrl+4` switches between continuous scrolling and the page stack, and
+source view, `Ctrl+4` toggles the page stack, `Ctrl+5` toggles the two-page spread, and
 `Ctrl+Shift+O` opens the file in an editor at the current source position.
 
-`Space` turns the page on and `Shift+Space` turns it back, in either reading mode, and a
-held key walks on through the document. Both modes turn by the same pages: a page opens on
-a line's own top -- never halfway through a line -- and its last line ends on a line's own
-bottom, so the foot of a page never cuts one in half. The two lines the reader has just
-read stand again at the top of the page they land on, which is the handhold a page turn is
-for. On a system with animations switched off (Ease of Access), the page stack goes
-straight to the page instead of gliding to it.
+`Space` turns forward and `Shift+Space` turns back. Hold either to keep turning.
+Continuous scrolling and the page stack retain two lines of overlap. A spread shows
+consecutive pages side by side when the window has room, and one page at a time in a
+narrower window. The page stack turns immediately when system animations are off.
+
+On wide windows, the **Reading mode** menu can show a heading outline in the left
+margin. In continuous scroll it can also place footnotes beside their first citation
+and draw a paper frame around the text. Margin footnotes support search, selection,
+copy and links. The **Extra wide** measure extends the prose column to 58 em.
 
 Dragging a selection to the top or bottom of the page scrolls it on, and keeps it scrolling
 while the pointer stays there: the twenty points next to the page's own edge move at a steady
@@ -366,6 +368,7 @@ caret -- which the menu has no rows for and therefore the page does not list.
 | --- | --- |
 | `Ctrl+O` / `Ctrl+R` | open a document · read it again from disk |
 | `Ctrl+4` | continuous scrolling · vertical page stack |
+| `Ctrl+5` | continuous scrolling · two-page spread |
 | `Ctrl+Tab` / `Ctrl+W` | next/previous tab · close the active tab |
 | `Ctrl+Alt+Up/Down` | previous/next TXT chapter |
 | `Ctrl+F` / `F3` | find · next match |

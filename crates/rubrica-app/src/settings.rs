@@ -323,6 +323,45 @@ pub fn record_show_highlights(show: bool) {
     write_word(SUBKEY, "Highlights", u32::from(show));
 }
 
+/// Whether wide continuous-scroll pages float the document outline in the left margin.
+pub fn margin_outline() -> bool {
+    margin_outline_of(word(SUBKEY, "MarginOutline"))
+}
+
+fn margin_outline_of(stored: Option<u32>) -> bool {
+    stored != Some(0)
+}
+
+pub fn record_margin_outline(show: bool) {
+    write_word(SUBKEY, "MarginOutline", u32::from(show));
+}
+
+/// Whether footnotes cited in the prose are set in the right margin in wide scroll mode.
+pub fn sidenotes() -> bool {
+    sidenotes_of(word(SUBKEY, "Sidenotes"))
+}
+
+fn sidenotes_of(stored: Option<u32>) -> bool {
+    stored != Some(0)
+}
+
+pub fn record_sidenotes(show: bool) {
+    write_word(SUBKEY, "Sidenotes", u32::from(show));
+}
+
+/// Whether wide continuous-scroll pages frame the paper sheet over a recessed desk backdrop.
+pub fn paper_frame() -> bool {
+    paper_frame_of(word(SUBKEY, "PaperFrame"))
+}
+
+fn paper_frame_of(stored: Option<u32>) -> bool {
+    stored != Some(0)
+}
+
+pub fn record_paper_frame(show: bool) {
+    write_word(SUBKEY, "PaperFrame", u32::from(show));
+}
+
 /// Which rules a table draws around and inside itself: the grid, or the three rules of
 /// a printed table. The reader's own switch, and a missing value -- and a number this
 /// build never wrote -- means the grid, because that is the design every page was drawn
@@ -492,12 +531,21 @@ pub fn record_language(lang: Option<Language>) {
     write_text(SUBKEY, "Language", code);
 }
 
+/// How the reader moves through a document: continuous scroll, single-page stack, or open-book two-page spread.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ReadingMode {
+    #[default]
+    Scroll,
+    Stack,
+    Spread,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DocumentSettings {
     pub line_breaks: Option<bool>,
     pub plain: Option<bool>,
     pub source: bool,
-    pub page_stack: bool,
+    pub reading_mode: ReadingMode,
     pub text: rubrica_doc::plain::TextOptions,
     pub encoding: crate::reading::Encoding,
 }
@@ -511,7 +559,11 @@ impl DocumentSettings {
                 rubrica_doc::plain::ParagraphRule::BlankLines => 2,
             }, u32::from(self.text.chapters),
             crate::reading::Encoding::ALL.iter().position(|e| *e == self.encoding).unwrap_or(0) as u32,
-            u32::from(self.page_stack)]
+            match self.reading_mode {
+                ReadingMode::Scroll => 0,
+                ReadingMode::Stack => 1,
+                ReadingMode::Spread => 2,
+            }]
     }
 
     fn from_words(w: [Option<u32>; 7]) -> Self {
@@ -527,7 +579,11 @@ impl DocumentSettings {
                 chapters: w[4] != Some(0),
             },
             encoding: w[5].and_then(|v| crate::reading::Encoding::ALL.get(v as usize).copied()).unwrap_or_default(),
-            page_stack: w[6] == Some(1),
+            reading_mode: match w[6] {
+                Some(1) => ReadingMode::Stack,
+                Some(2) => ReadingMode::Spread,
+                _ => ReadingMode::Scroll,
+            },
         }
     }
 }
@@ -1168,13 +1224,15 @@ mod tests {    use super::*;
     #[test]
     fn document_preferences_round_trip_and_reject_unknown_values() {
         let chosen = DocumentSettings {
-            line_breaks: Some(true), plain: Some(false), source: true, page_stack: true,
+            line_breaks: Some(true), plain: Some(false), source: true, reading_mode: ReadingMode::Stack,
             text: rubrica_doc::plain::TextOptions {
                 paragraphs: rubrica_doc::plain::ParagraphRule::BlankLines, chapters: false,
             },
             encoding: crate::reading::Encoding::Big5,
         };
         assert_eq!(DocumentSettings::from_words(chosen.words().map(Some)), chosen);
+        let spread = DocumentSettings { reading_mode: ReadingMode::Spread, ..chosen };
+        assert_eq!(DocumentSettings::from_words(spread.words().map(Some)), spread);
         assert_eq!(DocumentSettings::from_words([None; 7]), DocumentSettings::default());
         assert_eq!(DocumentSettings::from_words([Some(u32::MAX); 7]), DocumentSettings::default());
         let old = DocumentSettings::from_words([Some(0), Some(1), Some(1), Some(2), Some(0), Some(1), None]);
@@ -1183,7 +1241,7 @@ mod tests {    use super::*;
         assert!(old.source);
         assert_eq!(old.text.paragraphs, rubrica_doc::plain::ParagraphRule::BlankLines);
         assert!(!old.text.chapters);
-        assert!(!old.page_stack);
+        assert_eq!(old.reading_mode, ReadingMode::Scroll);
         for encoding in crate::reading::Encoding::ALL {
             let preferences = DocumentSettings { encoding, ..Default::default() };
             assert_eq!(DocumentSettings::from_words(preferences.words().map(Some)), preferences);
@@ -1308,6 +1366,16 @@ mod tests {    use super::*;
         write_word(sub, "Highlights", 0);
         assert_eq!(word(sub, "Highlights"), Some(0), "the off came back as something else");
         clear(sub);
+    }
+
+    #[test]
+    fn wide_reading_layout_switches_default_to_on_and_respect_off() {
+        for check in [margin_outline_of, sidenotes_of, paper_frame_of] {
+            assert!(check(None));
+            assert!(check(Some(1)));
+            assert!(!check(Some(0)));
+            assert!(check(Some(9)));
+        }
     }
 
     /// The two drawing switches of a page's own furniture: which rules a table draws,

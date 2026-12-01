@@ -121,6 +121,7 @@ use rubrica_workspace::{DocumentRef, FileRef, FolderRef, Places, Tab, TabId, Tab
 use crate::theme::{ColorRole, Leading, Measure, TableLines, TextFace, Theme, Zoom};
 use crate::viewer::{self, Viewer};
 use crate::shortcuts::Shortcut;
+use crate::settings::ReadingMode;
 use crate::{Error, Result};
 
 /// The character drawn at a discretionary break, and the range to shape it from.
@@ -210,13 +211,37 @@ const DRAG_SLOP: f32 = 3.0;
 const FIRST_FRAME: crate::settings::Frame =
     crate::settings::Frame { left: 120, top: 100, width: 1080, height: 800, maximised: false };
 
-/// How the reader is choosing to move through the document. The two modes share the
-/// same display list; only the viewport and the navigation around it differ.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum ReadingMode {
-    #[default]
-    Scroll,
-    Stack,
+/// A footnote laid out in the right margin beside its first citation.
+pub struct Sidenote {
+    pub note: usize,
+    pub y: Pt,
+    pub height: Pt,
+    pub left: Pt,
+    pub width: Pt,
+    pub ops: Vec<Op>,
+    lines: std::ops::Range<usize>,
+    links: std::ops::Range<usize>,
+}
+
+/// Margin text follows the body in reading order but occupies its own column on screen.
+/// Finalize the indices after all body batches (including bottom notes) have landed.
+#[derive(Default)]
+struct MarginLayout {
+    notes: Vec<Sidenote>,
+    lines: Vec<SelLine>,
+    links: Vec<Hot>,
+}
+
+impl MarginLayout {
+    fn install(mut self, lines: &mut Vec<SelLine>, links: &mut Vec<Hot>) -> Vec<Sidenote> {
+        for note in &mut self.notes {
+            note.lines = note.lines.start + lines.len()..note.lines.end + lines.len();
+            note.links = note.links.start + links.len()..note.links.end + links.len();
+        }
+        lines.append(&mut self.lines);
+        links.append(&mut self.links);
+        self.notes
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -343,10 +368,30 @@ impl CardPaint {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SpreadLayout {
+    left_card: D2D_RECT_F,
+    right_card: Option<D2D_RECT_F>,
+    leaf_pad_x: f32,
+    leaf_pad_y: f32,
+    content_height: f32,
+}
+
+#[cfg(test)]
 fn page_stack_layout_for(client_w: f32, client_h: f32, content_dx: f32, top_bar: f32) -> PageStackLayout {
+    page_stack_layout_for_paper(client_w, client_h, content_dx, top_bar, None)
+}
+
+fn page_stack_layout_for_paper(
+    client_w: f32,
+    client_h: f32,
+    content_dx: f32,
+    top_bar: f32,
+    max_paper_w: Option<f32>,
+) -> PageStackLayout {
     let content_dx = content_dx.clamp(0.0, client_w.max(1.0));
     let area_width = (client_w - content_dx).max(1.0);
-    let width = (area_width - PAGE_STACK_INSET * 2.0).max(1.0);
+    let width = paper_width(area_width, max_paper_w.unwrap_or(f32::INFINITY));
     let left = content_dx + (area_width - width) * 0.5;
     let top = top_bar + PAGE_STACK_INSET;
     let content_height =
@@ -359,6 +404,137 @@ fn page_stack_layout_for(client_w: f32, client_h: f32, content_dx: f32, top_bar:
         gap: PAGE_STACK_GAP,
         content_height,
     }
+}
+
+fn stack_paper_cap(column_px: f32, base_px: f32) -> f32 {
+    column_px + 2.0 * (base_px * 3.2).clamp(32.0, 76.0)
+}
+
+fn paper_width(area_w: f32, cap: f32) -> f32 {
+    (area_w - 2.0 * PAGE_STACK_INSET).min(cap).max(1.0)
+}
+
+fn text_inset(width: f32, column_px: f32) -> f32 {
+    ((width - column_px) * 0.5).max(16.0)
+}
+
+fn spread_width(area_w: f32, column_px: f32, base_px: f32) -> (f32, bool) {
+    let two_up = column_px > 1.0 && area_w >= column_px * 2.0 + 96.0 + PAGE_STACK_INSET * 2.0;
+    let pad = (base_px * 3.0).clamp(28.0, 68.0);
+    let cap = if column_px > 1.0 { column_px + 2.0 * pad } else { f32::INFINITY };
+    let available = paper_width(area_w, f32::INFINITY);
+    ((if two_up { available * 0.5 } else { available }).min(cap), two_up)
+}
+
+fn spread_layout_for(
+    client_w: f32,
+    client_h: f32,
+    content_dx: f32,
+    top_bar: f32,
+    column_px: f32,
+    base_px: f32,
+) -> SpreadLayout {
+    let content_dx = content_dx.clamp(0.0, client_w.max(1.0));
+    let area_w = (client_w - content_dx).max(1.0);
+    let top = top_bar + PAGE_STACK_INSET;
+    let card_h = (client_h - top - PAGE_STACK_INSET).max(PAGE_FOOTER_H + 1.0);
+    let leaf_pad_y = (base_px * 1.4).clamp(20.0, 34.0).min((card_h - PAGE_FOOTER_H) * 0.2);
+    let content_height = (card_h - leaf_pad_y - PAGE_FOOTER_H).max(1.0);
+    let (width, two_up) = spread_width(area_w, column_px, base_px);
+    let book_w = if two_up { width * 2.0 } else { width };
+    let left = content_dx + (area_w - book_w) * 0.5;
+    let left_card = D2D_RECT_F { left, top, right: left + width, bottom: top + card_h };
+    let right_card = two_up.then_some(D2D_RECT_F {
+        left: left_card.right, right: left_card.right + width, ..left_card
+    });
+    let leaf_pad_x = text_inset(width, column_px);
+    SpreadLayout { left_card, right_card, leaf_pad_x, leaf_pad_y, content_height }
+}
+
+/// Right-margin column `(left_pt, width_pt)` for Tufte-style sidenotes, or `None`
+/// when the viewport does not leave enough room beside the main prose column.
+fn sidenote_column(client_pt: Pt, left: Pt, column: Pt, base: Pt) -> Option<(Pt, Pt)> {
+    let side_gap = (base * 2.4).max(28.0);
+    let edge_pad = (base * 1.6).max(18.0);
+    let right_room = client_pt - (left + column) - edge_pad;
+    if right_room < side_gap + 135.0 {
+        return None;
+    }
+    let side_left = left + column + side_gap;
+    let side_col = (right_room - side_gap).min((base * 17.5).max(240.0));
+    Some((side_left, side_col))
+}
+
+fn desk_color(palette: &Palette) -> Rgb {
+    if !palette.dark {
+        palette.code_bg
+    } else {
+        Rgb {
+            r: palette.bg.r * 0.55 + palette.tab_strip.r * 0.45,
+            g: palette.bg.g * 0.55 + palette.tab_strip.g * 0.45,
+            b: palette.bg.b * 0.55 + palette.tab_strip.b * 0.45,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scroll_paper_rect_for(
+    content_dx: f32,
+    client_w: f32,
+    prose_left: f32,
+    content_right: f32,
+    top_bar: f32,
+    content_bottom: f32,
+    base_px: f32,
+    has_sidenotes: bool,
+    enabled: bool,
+) -> Option<D2D_RECT_F> {
+    if !enabled || content_right <= prose_left {
+        return None;
+    }
+    let pad_x = (base_px * 3.2).clamp(32.0, 76.0);
+    let right_pad = if has_sidenotes { pad_x * 0.78 } else { pad_x };
+    let left = (prose_left - pad_x).max(content_dx + 12.0);
+    let right = (content_right + right_pad).min(client_w - 16.0);
+    let area_w = (client_w - content_dx).max(1.0);
+    if area_w - (right - left) < 48.0 {
+        return None;
+    }
+    Some(D2D_RECT_F { left, top: top_bar, right, bottom: content_bottom })
+}
+
+const OUTLINE_HEADER_H: f32 = 26.0;
+const OUTLINE_ROW_H: f32 = 28.0;
+
+#[allow(clippy::too_many_arguments)]
+fn margin_outline_rect_for(
+    content_dx: f32,
+    anchor_left: f32,
+    top_bar: f32,
+    content_bottom: f32,
+    scale: f32,
+    heading_count: usize,
+    enabled: bool,
+    tree_visible: bool,
+    mode: ReadingMode,
+) -> Option<D2D_RECT_F> {
+    if !enabled || tree_visible || mode == ReadingMode::Spread || heading_count < 2 {
+        return None;
+    }
+    let avail_left = anchor_left - content_dx;
+    if avail_left < 220.0 * scale {
+        return None;
+    }
+    let w = (avail_left - 64.0 * scale).clamp(185.0 * scale, 270.0 * scale);
+    let right = anchor_left - 34.0 * scale;
+    let left = right - w;
+    let top = top_bar + 28.0 * scale;
+    let bottom = (content_bottom - 28.0 * scale).max(top + 24.0 * scale);
+    Some(D2D_RECT_F { left, top, right, bottom })
+}
+
+fn active_heading_index(anchor_tops: &[Pt], scroll: Pt, threshold: Pt) -> usize {
+        anchor_tops.partition_point(|&top| top <= scroll + threshold).saturating_sub(1)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -944,10 +1120,10 @@ fn visible_band(
     bottom: Pt,
     sorted: bool,
 ) -> std::ops::Range<usize> {
-    debug_assert_eq!(reach.len(), ops.len(), "one reach per op, or the band is not this list's");
     if !sorted {
         return 0..ops.len();
     }
+    debug_assert_eq!(reach.len(), ops.len(), "one reach per op, or the band is not this list's");
     let first = reach.partition_point(|r| *r < top);
     let past = ops.partition_point(|op| op_top(op) <= bottom);
     first..past.max(first)
@@ -1068,6 +1244,24 @@ impl LayoutSink for RemoteSink {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct ReaderLayout {
+    mode: ReadingMode,
+    sidenotes: bool,
+}
+
+impl ReaderLayout {
+    /// Horizontal extent of one visible sheet, in document coordinates (points).
+    fn table_bounds(self, client_w: f32, column: Pt, left: Pt, base: Pt, k: f32) -> (Pt, Pt) {
+        let width = match self.mode {
+            ReadingMode::Scroll => return (0.0, client_w / k),
+            ReadingMode::Stack => paper_width(client_w, stack_paper_cap(column * k, base * k)),
+            ReadingMode::Spread => spread_width(client_w, column * k, base * k).0,
+        };
+        (left - text_inset(width, column * k) / k, width / k)
+    }
+}
+
 /// Everything a worker layout is handed.
 struct LayoutRequest {
     epoch: u64,
@@ -1085,6 +1279,7 @@ struct LayoutRequest {
     page_w: f32,
     dpi: f32,
     hyphenate: bool,
+    layout: ReaderLayout,
 }
 
 /// Lay a document out on a worker thread, waking the window as batches land. The
@@ -1119,7 +1314,7 @@ fn spawn_layout(
             sender,
             window,
         };
-        build_in_chunks(
+        build_in_chunks_with(
             &mut font,
             &request.theme,
             &request.doc,
@@ -1127,6 +1322,7 @@ fn spawn_layout(
             request.dpi,
             &mut objects,
             hyphenator,
+            request.layout,
             &mut sink,
         );
     });
@@ -1471,14 +1667,21 @@ pub fn caret_at(sel: &[SelLine], x: f32, y: f32) -> Caret {
     // The nearest boundary, because a character's own ink starts a point or two to the
     // right of the slot it was allocated, and a click that means the next character
     // must not keep selecting the one before it.
-    let ch = l.xs.iter().enumerate().min_by(|(i, a), (j, b)| {
-        (*a - x).abs().total_cmp(&(*b - x).abs()).then(j.cmp(i))
-    }).map_or(0, |(i, _)| i);
+    // Mapping a pointer through a translated page can round a midpoint by a
+    // fraction of a pixel. Keep the trailing boundary on either side of that rounding.
+    let nearest = l.xs.iter().map(|edge| (edge - x).abs()).fold(f32::INFINITY, f32::min);
+    let ch = l.xs.iter().rposition(|edge| (edge - x).abs() <= nearest + 0.001).unwrap_or(0);
     Caret { line, ch }
 }
 
 /// Visual rectangles for a logical selection; a bidi line can need several.
 pub fn selection_rects(sel: &[SelLine], s: Selection) -> Vec<(f32, f32, f32, f32)> {
+    selection_rects_at(sel, s, |_, x, _| x)
+}
+
+fn selection_rects_at(sel: &[SelLine], s: Selection, paint_x: impl Fn(usize, f32, f32) -> f32)
+    -> Vec<(f32, f32, f32, f32)>
+{
     let mut out = Vec::new();
     for (line, lo, hi) in pieces(sel, s) {
         let l = &sel[line];
@@ -1502,7 +1705,7 @@ pub fn selection_rects(sel: &[SelLine], s: Selection) -> Vec<(f32, f32, f32, f32
             }
             adjacent = true;
         }
-        out.extend(merged.into_iter().map(|(a, b)| (a, l.y, b - a, l.h)));
+        out.extend(merged.into_iter().map(|(a, b)| (paint_x(line, a, l.y), l.y, b - a, l.h)));
     }
     out
 }
@@ -1693,6 +1896,7 @@ fn plain_chord(ctrl: bool, alt: bool, repeated: bool, key: usize) -> Option<Comm
     match key {
         0x33 => Some(Command::SourceView),
         0x34 => Some(Command::TogglePageMode),
+        0x35 => Some(Command::ToggleSpreadMode),
         _ => None,
     }
 }
@@ -1945,6 +2149,7 @@ pub struct Page {
     /// crosses, so the count is never fewer than the spans and says which mark the
     /// switches were on.
     pub(crate) capsules_drawn: usize,
+    pub sidenotes: Vec<Sidenote>,
 }
 
 pub struct View {
@@ -2016,6 +2221,14 @@ pub struct View {
     /// window's own bookkeeping. Set in [`Self::attach`], once there is a window.
     hwnd: HWND,
     reading_mode: ReadingMode,
+    margin_outline: bool,
+    sidenotes_enabled: bool,
+    paper_frame: bool,
+    sidenotes: Vec<Sidenote>,
+    outline_scroll: f32,
+    outline_hot: Option<usize>,
+    page_left: Pt,
+    page_column: Pt,
     page_starts: Vec<Pt>,
     /// The place the reader is standing in, as the last relayout left them: the character
     /// they were reading, and the offset that relayout snapped them to.
@@ -2119,6 +2332,7 @@ pub struct View {
     /// The current document's text statistics, counted once where the document is
     /// built rather than on every keystroke of a wheel.
     counts: rubrica_doc::stats::TextCounts,
+    outline: DocumentOutline,
     tracking_leave: bool,
     /// Other tabs' materialized pages; see [`TabPage`].
     pages: HashMap<TabId, TabPage>,
@@ -2506,8 +2720,12 @@ struct TabPage {
     /// The document's counts, which travel with it: a tab switch swaps this along with
     /// the text the numbers were taken from.
     counts: rubrica_doc::stats::TextCounts,
+    outline: DocumentOutline,
     ops: Vec<Op>,
     reading_mode: ReadingMode,
+    sidenotes: Vec<Sidenote>,
+    page_left: Pt,
+    page_column: Pt,
     page_starts: Vec<Pt>,
     page_place: Option<(Pt, usize)>,
     sel_index: Vec<SelLine>,
@@ -2554,9 +2772,13 @@ impl TabPage {
             layout_dpi: 96.0,
             source: String::new(),
             doc: Arc::new(Document { blocks: Vec::new(), footnotes: Vec::new() }),
+            outline: DocumentOutline::default(),
             counts: rubrica_doc::stats::TextCounts::default(),
             ops: Vec::new(),
             reading_mode: ReadingMode::Scroll,
+            sidenotes: Vec::new(),
+            page_left: 0.0,
+            page_column: 0.0,
             page_starts: Vec::new(),
             page_place: None,
             sel_index: Vec::new(),
@@ -3050,7 +3272,11 @@ enum Command {
     ZoomOut,
     ZoomReset,
     TogglePageMode,
-    PageMode(bool),
+    ToggleSpreadMode,
+    PageMode(ReadingMode),
+    MarginOutline(bool),
+    Sidenotes(bool),
+    PaperFrame(bool),
     PreviousPage,
     NextPage,
     /// Set the page in one of the faces [`TextFace::ALL`] offers, by index.
@@ -3255,8 +3481,12 @@ fn action_of(cmd: &Command) -> Shortcut {
         // it is one action, and the row for each mode prints it nowhere in the menu (the
         // key would promise to choose the row it stands beside, and it does not).
         Command::TogglePageMode => Shortcut::PageStack,
-        Command::PageMode(true) => Shortcut::PageStack,
-        Command::PageMode(false) => Shortcut::ContinuousScroll,
+        Command::ToggleSpreadMode | Command::PageMode(ReadingMode::Spread) => Shortcut::TwoPageSpread,
+        Command::PageMode(ReadingMode::Stack) => Shortcut::PageStack,
+        Command::PageMode(ReadingMode::Scroll) => Shortcut::ContinuousScroll,
+        Command::MarginOutline(_) => Shortcut::MarginOutline,
+        Command::Sidenotes(_) => Shortcut::Sidenotes,
+        Command::PaperFrame(_) => Shortcut::PaperFrame,
         Command::PreviousPage => Shortcut::PreviousPage,
         Command::NextPage => Shortcut::NextPage,
         Command::CheckUpdates => Shortcut::CheckUpdates,
@@ -3363,7 +3593,11 @@ struct MenuState {
     /// Which entry of [`Measure::ALL`] the column is capped at right now.
     measure: usize,
     reading_mode: ReadingMode,
+    margin_outline: bool,
+    sidenotes: bool,
+    paper_frame: bool,
     page: usize,
+    page_step: usize,
     page_count: usize,
     /// Which items the status bar is showing, as the bits of
     /// [`crate::settings::STATUS_ITEMS`].
@@ -3433,11 +3667,16 @@ fn menu_items(s: &MenuState) -> Vec<MenuRow> {    // A tab in a menu string star
         row(Command::ZoomReset, with_hint(i18n::t(s.lang, Key::MenuZoomReset), &Command::ZoomReset), true),
     ]);
     v.push(MenuRow::Sub { label: i18n::t(s.lang, Key::MenuReadingMode), items: vec![
-        check(Command::PageMode(false), i18n::t(s.lang, Key::MenuContinuousScroll), s.reading_mode == ReadingMode::Scroll),
-        check(Command::PageMode(true), with_hint(i18n::t(s.lang, Key::MenuPageStack), &Command::PageMode(true)), s.reading_mode == ReadingMode::Stack),
+        check(Command::PageMode(ReadingMode::Scroll), i18n::t(s.lang, Key::MenuContinuousScroll), s.reading_mode == ReadingMode::Scroll),
+        check(Command::PageMode(ReadingMode::Stack), with_hint(i18n::t(s.lang, Key::MenuPageStack), &Command::PageMode(ReadingMode::Stack)), s.reading_mode == ReadingMode::Stack),
+        check(Command::PageMode(ReadingMode::Spread), with_hint(i18n::t(s.lang, Key::MenuTwoPageSpread), &Command::PageMode(ReadingMode::Spread)), s.reading_mode == ReadingMode::Spread),
+        MenuRow::Gap,
+        check(Command::MarginOutline(!s.margin_outline), i18n::t(s.lang, Key::MenuMarginOutline), s.margin_outline),
+        check(Command::Sidenotes(!s.sidenotes), i18n::t(s.lang, Key::MenuSidenotes), s.sidenotes),
+        check(Command::PaperFrame(!s.paper_frame), i18n::t(s.lang, Key::MenuPaperFrame), s.paper_frame),
         MenuRow::Gap,
         row(Command::PreviousPage, with_hint(i18n::t(s.lang, Key::MenuPreviousPage), &Command::PreviousPage), s.reading_mode == ReadingMode::Scroll || s.page > 0),
-        row(Command::NextPage, with_hint(i18n::t(s.lang, Key::MenuNextPage), &Command::NextPage), s.reading_mode == ReadingMode::Scroll || s.page + 1 < s.page_count),
+        row(Command::NextPage, with_hint(i18n::t(s.lang, Key::MenuNextPage), &Command::NextPage), s.reading_mode == ReadingMode::Scroll || s.page + s.page_step.max(1) < s.page_count),
     ] });
     // What the status bar is showing, one checkbox an item. A bar with nothing checked
     // is not drawn at all: leaving the chrome off is the reader's answer to a page they
@@ -3814,6 +4053,20 @@ fn outline(doc: &Document, anchors: usize) -> Vec<Outline> {
         .collect()
 }
 
+#[derive(Default)]
+struct DocumentOutline {
+    headings: Vec<Outline>,
+    min_level: u8,
+}
+
+impl DocumentOutline {
+    fn new(doc: &Document) -> Self {
+        let headings = outline(doc, usize::MAX);
+        let min_level = headings.iter().map(|heading| heading.level).min().unwrap_or(1);
+        Self { headings, min_level }
+    }
+}
+
 /// The outline as rows of a submenu, indented by level.
 ///
 /// An em space per step, because a menu has no other way to say "this belongs to the line
@@ -3976,13 +4229,19 @@ fn layout_needs_worker(doc: &Document) -> bool {
 #[derive(Clone, Copy, Debug)]
 struct ResizePreview {
     width: f32,
+    ink_width: f32,
     left: f32,
     inset: f32,
 }
 
 impl ResizePreview {
     fn shift(self, client_width: f32) -> f32 {
-        ((client_width - self.width) * 0.5).max(self.inset - self.left)
+        let delta = if client_width <= self.width {
+            client_width - self.width
+        } else {
+            (client_width - self.ink_width).max(0.0)
+        };
+        (delta * 0.5).max(self.inset - self.left)
     }
 }
 
@@ -4078,6 +4337,7 @@ fn new_view(
         pending_heading: None,
         pending_source: None,
         doc: Arc::new(Document::source("")),
+        outline: DocumentOutline::default(),
         source: String::new(),
         source_view: false,
         text_options: TextOptions::default(),
@@ -4102,6 +4362,14 @@ fn new_view(
         layout_job: None,
         hwnd: HWND(std::ptr::null_mut()),
         reading_mode: ReadingMode::Scroll,
+        margin_outline: crate::settings::margin_outline(),
+        sidenotes_enabled: crate::settings::sidenotes(),
+        paper_frame: crate::settings::paper_frame(),
+        sidenotes: Vec::new(),
+        outline_scroll: 0.0,
+        outline_hot: None,
+        page_left: 0.0,
+        page_column: 0.0,
         page_starts: Vec::new(),
         page_place: None,
         page_transition: None,
@@ -5008,8 +5276,9 @@ unsafe fn search_key(hwnd: HWND, vk: u32) -> Option<LRESULT> {
 impl View {
     fn capture_resize_preview(&self) -> ResizePreview {
         let width = (self.client_w - self.content_dx()).max(1.0);
-        let top = if self.reading_mode == ReadingMode::Stack && self.layout_job.is_none() {
-            self.page_start(self.current_page_index()).unwrap_or(0.0) * scale_of(self.dpi)
+        let top = if self.is_paged() && self.layout_job.is_none() {
+            let index = if self.spread_two_up() { self.spread_base_index() } else { self.current_page_index() };
+            self.page_start(index).unwrap_or(0.0) * scale_of(self.dpi)
         } else {
             scroll_dip(self.scroll, self.dpi)
         };
@@ -5037,7 +5306,8 @@ impl View {
         ResizePreview {
             // An overflowing table can be wider than its original viewport. Account
             // for its actual reach when widening rather than keeping a bare gutter.
-            width: width.max(left + right),
+            width,
+            ink_width: width.max(left + right),
             left,
             inset: (self.theme.base * MARGIN_EM * 0.25 * scale_of(self.dpi)).min(left),
         }
@@ -5280,7 +5550,7 @@ impl View {
         self.decoded_encoding = decoded.as_ref().map_or(Encoding::Utf8, |d| d.encoding);
         self.encoding_guessed = decoded.is_some_and(|d| d.guessed);
         self.line_break_override = preferences.line_breaks;
-        self.reading_mode = if preferences.page_stack { ReadingMode::Stack } else { ReadingMode::Scroll };
+        self.reading_mode = preferences.reading_mode;
         self.workspace = workspace;
         // The shelf and the folder history are read here rather than in the window's
         // constructor: both are registry reads, and neither is needed to open a window.
@@ -5668,6 +5938,10 @@ impl View {
                     if self.scroll_tree(ticks) {
                         let _ = InvalidateRect(Some(hwnd), None, false);
                     }
+                    return LRESULT(0);
+                }
+                if !held(VK_CONTROL) && self.scroll_margin_outline(pt.x as f32, pt.y as f32, ticks) {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
                     return LRESULT(0);
                 }
                 if held(VK_SHIFT) {
@@ -6210,7 +6484,11 @@ impl View {
                     let _ = InvalidateRect(Some(hwnd), None, false);
                     return LRESULT(0);
                 }
-                if y >= self.content_bottom() || (self.reading_mode == ReadingMode::Stack && self.page_point(x, y).is_none()) {
+                if let Some(heading) = self.margin_outline_at(x, y) {
+                    self.jump_to(self.anchor_tops.get(heading).copied(), hwnd);
+                    return LRESULT(0);
+                }
+                if y >= self.content_bottom() || (self.is_paged() && self.page_point(x, y).is_none()) {
                     return LRESULT(0);
                 }
                 self.pressed = None;
@@ -6297,7 +6575,9 @@ impl View {
                             && (self.tab_at(px, py).is_some() || self.tab_overflow_at(px, py))
                     } else {
                         py < self.content_bottom()
-                            && (self.page_button_at(px, py).is_some() || self.hot_at(px, py).is_some())
+                            && (self.page_button_at(px, py).is_some()
+                                || self.margin_outline_at(px, py).is_some()
+                                || self.hot_at(px, py).is_some())
                     };
                     SetCursor(Some(if over { self.hand } else { self.arrow }));
                     LRESULT(1)
@@ -6316,6 +6596,7 @@ impl View {
                 let btn_hot = self.cap_hot;
                 let over_hot = self.overflow_hot;
                 let page_hot = self.page_hot;
+                let outline_hot = self.outline_hot;
                 // Armed on the first move anywhere, not only on one over the strip:
                 // the page keeps hovers of its own -- the stack's arrows, and the note
                 // a citation opens -- and a pointer that leaves the window holding one
@@ -6339,16 +6620,19 @@ impl View {
                         && self.tab_overflow_at(x, y);
                     self.page_hot = None;
                     self.page_pressed = None;
+                    self.outline_hot = None;
                 } else {
                     self.tab_hot = None;
                     self.cap_hot = None;
                     self.overflow_hot = false;
                     self.page_hot = self.page_button_at(x, y);
+                    self.outline_hot = self.margin_outline_at(x, y);
                 }
                 if self.tab_hot != hot
                     || self.cap_hot != btn_hot
                     || self.overflow_hot != over_hot
                     || self.page_hot != page_hot
+                    || self.outline_hot != outline_hot
                 {
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }
@@ -6530,7 +6814,7 @@ impl View {
     }
 
     fn wheel_navigation(&mut self, ticks: f32, hwnd: HWND) {
-        if self.reading_mode == ReadingMode::Stack {
+        if self.is_paged() {
             if ticks != 0.0 {
                 self.page_command(if ticks > 0.0 { -1 } else { 1 }, hwnd);
             }
@@ -6539,29 +6823,53 @@ impl View {
         }
     }
 
-    fn set_reading_mode(&mut self, stack: bool, hwnd: HWND) {
-        let mode = if stack { ReadingMode::Stack } else { ReadingMode::Scroll };
+    fn set_reading_mode(&mut self, mode: ReadingMode, hwnd: HWND) {
         if self.reading_mode == mode {
             return;
         }
         if self.page_transition.take().is_some() {
             let _ = unsafe { KillTimer(Some(hwnd), PAGE_TIMER) };
         }
+        let was_sidenotes = self.sidenotes_enabled && self.reading_mode == ReadingMode::Scroll;
+        let now_sidenotes = self.sidenotes_enabled && mode == ReadingMode::Scroll;
         self.reading_mode = mode;
         self.page_hot = None;
         self.page_pressed = None;
-        self.snap_to_page();
         self.remember_document();
+        if (was_sidenotes != now_sidenotes && !self.doc.footnotes.is_empty())
+            || !self.table_headers.is_empty() || self.layout_job.is_some()
+        {
+            let anchor = self.pending_anchor.or_else(|| self.page_place_at());
+            self.relayout_from_anchor(anchor);
+        } else {
+            self.repaginate_reader();
+            self.snap_to_page();
+        }
         let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
     }
 
     fn toggle_reading_mode(&mut self, hwnd: HWND) {
-        let stack = self.reading_mode == ReadingMode::Scroll;
-        self.set_reading_mode(stack, hwnd);
+        let next = if self.reading_mode == ReadingMode::Stack { ReadingMode::Scroll } else { ReadingMode::Stack };
+        self.set_reading_mode(next, hwnd);
+    }
+
+    fn set_sidenotes(&mut self, on: bool) {
+        if self.sidenotes_enabled == on { return; }
+        self.sidenotes_enabled = on;
+        self.layout_epoch += 1;
+        if self.reading_mode == ReadingMode::Scroll && !self.doc.footnotes.is_empty() {
+            let anchor = self.pending_anchor.or_else(|| self.page_place_at());
+            self.relayout_from_anchor(anchor);
+        }
+    }
+
+    fn toggle_spread_mode(&mut self, hwnd: HWND) {
+        let next = if self.reading_mode == ReadingMode::Spread { ReadingMode::Scroll } else { ReadingMode::Spread };
+        self.set_reading_mode(next, hwnd);
     }
 
     fn page_command(&mut self, delta: i32, hwnd: HWND) {
-        if self.reading_mode == ReadingMode::Stack {
+        if self.is_paged() {
             self.turn_page(delta, hwnd);
         } else {
             // A page in continuous scroll is the page the page stack and the page
@@ -6591,12 +6899,17 @@ impl View {
     }
 
     fn turn_page(&mut self, delta: i32, hwnd: HWND) {
-        if self.reading_mode != ReadingMode::Stack || self.page_transition.is_some() {
+        if !self.is_paged() || self.page_transition.is_some() {
             return;
         }
-        let from_index = self.current_page_index();
-        let to_index = (from_index as isize + delta as isize)
-            .clamp(0, self.page_count() as isize - 1) as usize;
+        let step = self.page_step() as isize;
+        let from_index = if self.spread_two_up() {
+            self.spread_base_index()
+        } else {
+            self.current_page_index()
+        };
+        let to_index = (from_index as isize + delta as isize * step)
+            .clamp(0, self.max_page_index() as isize) as usize;
         if to_index == from_index {
             return;
         }
@@ -6614,7 +6927,7 @@ impl View {
         // same thing; both get the page itself rather than two hundred milliseconds of
         // one page becoming another. The flag is taken here, so the next press is
         // answered on its own terms.
-        let straight = self.page_held || !animations_on();
+        let straight = self.page_held || !animations_on() || self.reading_mode == ReadingMode::Spread;
         if straight {
             self.scroll = to;
             self.remember_reading();
@@ -6681,28 +6994,62 @@ impl View {
     }
 
     fn page_point(&self, x: f32, y: f32) -> Option<(f32, f32)> {
-        if self.reading_mode == ReadingMode::Stack {
-            if self.page_transition.is_some() { return None; }
-            let layout = self.page_stack_layout();
-            let index = self.current_page_index();
-            let body_top = layout.top + self.page_header_height(index);
-            if y < body_top || y > body_top + self.page_content_height(index) || x < layout.left || x > layout.left + layout.width {
-                return None;
+        match self.reading_mode {
+            ReadingMode::Stack => {
+                if self.page_transition.is_some() { return None; }
+                let layout = self.page_stack_layout();
+                let index = self.current_page_index();
+                let body_top = layout.top + self.page_header_height(index);
+                if y < body_top || y > body_top + self.page_content_height(index) || x < layout.left || x > layout.left + layout.width {
+                    return None;
+                }
+                if y >= self.content_bottom() {
+                    // The status bar is pinned over the foot of the card's own band; a
+                    // pointer on the chrome is not a pointer on the page.
+                    return None;
+                }
+                let tx = self.stack_tx(&layout);
+                let start = self.page_start(index).unwrap_or(0.0);
+                Some((x - tx, y + start * scale_of(self.dpi) - body_top))
             }
-            if y >= self.content_bottom() {
-                // The status bar is pinned over the foot of the card's own band; a
-                // pointer on the chrome is not a pointer on the page.
-                return None;
+            ReadingMode::Spread => {
+                if self.page_transition.is_some() || y >= self.content_bottom() {
+                    return None;
+                }
+                let layout = self.spread_layout();
+                let base = if layout.right_card.is_some() {
+                    self.spread_base_index()
+                } else {
+                    self.current_page_index()
+                };
+                let count = self.page_count();
+                let k = scale_of(self.dpi);
+                let hit_leaf = |card: D2D_RECT_F, index: usize| -> Option<(f32, f32)> {
+                    let body_top = card.top + layout.leaf_pad_y + self.spread_page_header_height(index);
+                    let content_h = self.spread_page_content_height(index);
+                    if x < card.left || x > card.right || y < body_top || y > body_top + content_h {
+                        return None;
+                    }
+                    let tx = self.spread_leaf_tx(card, layout.leaf_pad_x);
+                    let start = self.page_start(index).unwrap_or(0.0);
+                    Some((x - tx, y + start * k - body_top))
+                };
+                if let Some(pt) = hit_leaf(layout.left_card, base) {
+                    return Some(pt);
+                }
+                if let Some(right_card) = layout.right_card {
+                    if base + 1 < count {
+                        return hit_leaf(right_card, base + 1);
+                    }
+                }
+                None
             }
-            let page_w = (self.client_w - self.content_dx()).max(1.0);
-            let tx = layout.left - (page_w - layout.width) * 0.5 + self.resize_page_shift();
-            let start = self.page_start(index).unwrap_or(0.0);
-            Some((x - tx, y + start * scale_of(self.dpi) - body_top))
-        } else {
-            if y < top_bar_height(self.dpi) || y >= self.content_bottom() || x < self.content_dx()
-                || x >= self.content_dx() + reading_right(self.client_w - self.content_dx())
-            { return None; }
-            Some((x - self.content_dx() - self.resize_page_shift(), document_y(y, self.scroll, self.dpi)))
+            ReadingMode::Scroll => {
+                if y < top_bar_height(self.dpi) || y >= self.content_bottom() || x < self.content_dx()
+                    || x >= self.content_dx() + reading_right(self.client_w - self.content_dx())
+                { return None; }
+                Some((x - self.content_dx() - self.resize_page_shift(), document_y(y, self.scroll, self.dpi)))
+            }
         }
     }
 
@@ -6713,20 +7060,55 @@ impl View {
     /// A document point under the strip has no place in the window, which is the same
     /// answer [`View::page_point`] gives for it in the other direction.
     fn client_point(&self, x: f32, y: f32) -> Option<(f32, f32)> {
-        if self.reading_mode == ReadingMode::Stack {
-            if self.page_transition.is_some() { return None; }
-            let layout = self.page_stack_layout();
-            let page_w = (self.client_w - self.content_dx()).max(1.0);
-            let tx = layout.left - (page_w - layout.width) * 0.5 + self.resize_page_shift();
-            let index = self.current_page_index();
-            let start = self.page_start(index).unwrap_or(0.0);
-            let body_top = layout.top + self.page_header_height(index);
-            let (cx, cy) = (x + tx, y - start * scale_of(self.dpi) + body_top);
-            let inside = cx >= layout.left && cx <= layout.left + layout.width && cy >= body_top;
-            inside.then_some((cx, cy))
-        } else {
-            let cy = y - scroll_paint_offset(self.scroll, self.dpi);
-            (cy >= top_bar_height(self.dpi)).then_some((x + self.content_dx() + self.resize_page_shift(), cy))
+        match self.reading_mode {
+            ReadingMode::Stack => {
+                if self.page_transition.is_some() { return None; }
+                let layout = self.page_stack_layout();
+                let tx = self.stack_tx(&layout);
+                let index = self.current_page_index();
+                let start = self.page_start(index).unwrap_or(0.0);
+                let body_top = layout.top + self.page_header_height(index);
+                let (cx, cy) = (x + tx, y - start * scale_of(self.dpi) + body_top);
+                let inside = cx >= layout.left && cx <= layout.left + layout.width && cy >= body_top;
+                inside.then_some((cx, cy))
+            }
+            ReadingMode::Spread => {
+                if self.page_transition.is_some() { return None; }
+                let layout = self.spread_layout();
+                let base = if layout.right_card.is_some() {
+                    self.spread_base_index()
+                } else {
+                    self.current_page_index()
+                };
+                let count = self.page_count();
+                let k = scale_of(self.dpi);
+                let map_leaf = |card: D2D_RECT_F, index: usize| -> Option<(f32, f32)> {
+                    let start = self.page_start(index)?;
+                    let body_top = card.top + layout.leaf_pad_y + self.spread_page_header_height(index);
+                    let content_h = self.spread_page_content_height(index);
+                    let start_dip = start * k;
+                    if y < start_dip - 0.5 || y > start_dip + content_h + 0.5 {
+                        return None;
+                    }
+                    let tx = self.spread_leaf_tx(card, layout.leaf_pad_x);
+                    let (cx, cy) = (x + tx, y - start_dip + body_top);
+                    let inside = cx >= card.left && cx <= card.right && cy >= body_top && cy <= body_top + content_h;
+                    inside.then_some((cx, cy))
+                };
+                if let Some(pt) = map_leaf(layout.left_card, base) {
+                    return Some(pt);
+                }
+                if let Some(right_card) = layout.right_card {
+                    if base + 1 < count {
+                        return map_leaf(right_card, base + 1);
+                    }
+                }
+                None
+            }
+            ReadingMode::Scroll => {
+                let cy = y - scroll_paint_offset(self.scroll, self.dpi);
+                (cy >= top_bar_height(self.dpi)).then_some((x + self.content_dx() + self.resize_page_shift(), cy))
+            }
         }
     }
 
@@ -6792,15 +7174,22 @@ impl View {
     /// document, so the only translation the test needs is the scroll.
     fn hot_at(&self, x: f32, y: f32) -> Option<usize> {
         let (x, y) = self.page_point(x, y)?;
+        if let Some(note) = self.sidenote_at(x, y) {
+            return note.links.clone().find(|&i| {
+                let h = &self.hotspots[i];
+                x >= h.x && x <= h.x + h.w && y >= h.y && y <= h.y + h.h
+            });
+        }
         let table_rail = self.table_rail_at(x, y);
-        self.hotspots
+        let body_end = self.sidenotes.first().map_or(self.hotspots.len(), |note| note.links.start);
+        self.hotspots[..body_end]
             .iter()
             .position(|h| {
                 if let HotKind::Wide(i) = h.kind {
                     if let Some(region) = self.wide_regions.get(i) {
                         if region.kind == WideKind::Table {
                             if table_rail != Some(i) { return false; }
-                            let (top, bottom) = self.wide_view_band();
+                            let (top, bottom) = self.wide_view_band(y);
                             return self.wide_control_rect(region, top, bottom)
                                 .is_some_and(|r| x >= r.left && x < r.right && y >= r.top && y < r.bottom);
                         }
@@ -6808,7 +7197,7 @@ impl View {
                             return x >= h.x && x < h.x + h.w && y >= h.y && y < h.y + h.h;
                         }
                         if region.kind == WideKind::Diagram {
-                            let (top, bottom) = self.wide_view_band();
+                            let (top, bottom) = self.wide_view_band(y);
                             let control = self.wide_control_rect(region, top, bottom)
                                 .is_some_and(|r| x >= r.left && x < r.right && y >= r.top && y < r.bottom);
                             return control || (x >= h.x && x < h.x + h.w && y >= h.y && y < h.y + h.h);
@@ -6858,7 +7247,7 @@ impl View {
             }
             return;
         }
-        let over = self.cite_at(x, y);
+        let over = self.cite_at(x, y).filter(|&note| !self.sidenote_visible(note));
         let held = self.on_note_bubble(x, y);
         let was = self.note_hover.map(|h| h.note);
         let next = hover_step(self.note_hover, over, held, now_ms());
@@ -6914,10 +7303,16 @@ impl View {
             .map_or(0.0, |r| region_shift(r, self.wide_offset, x, y))
     }
 
-    fn wide_view_band(&self) -> (f32, f32) {
-        if self.reading_mode == ReadingMode::Stack && self.layout_job.is_none() {
+    fn wide_view_band(&self, doc_y: f32) -> (f32, f32) {
+        if self.is_paged() && self.layout_job.is_none() {
+            let k = scale_of(self.dpi);
+            if self.reading_mode == ReadingMode::Spread {
+                let index = page_index_at(&self.page_starts, doc_y / k);
+                let top = self.page_start(index).unwrap_or(0.0) * k;
+                return (top, top + self.spread_page_content_height(index));
+            }
             let index = self.current_page_index();
-            let top = self.page_start(index).unwrap_or(0.0) * scale_of(self.dpi);
+            let top = self.page_start(index).unwrap_or(0.0) * k;
             (top, top + self.page_content_height(index))
         } else {
             let top = scroll_dip(self.scroll, self.dpi);
@@ -7177,8 +7572,20 @@ impl View {
     /// The place in the page's text under a pointer position given in client pixels,
     /// translated into document pixels the same way [`View::hot_at`] translates.
     fn caret_under(&self, x: f32, y: f32) -> Caret {
-        let Some((x, y)) = self.page_point(x, y) else { return Caret { line: 0, ch: 0 } };
-        caret_at(&self.sel_index, self.unpan_x(x, y), y)
+        let point = self.page_point(x, y).or_else(|| {
+            (self.press_caret.is_some() && self.reading_mode == ReadingMode::Scroll)
+                .then(|| (x - self.content_dx() - self.resize_page_shift(), document_y(y, self.scroll, self.dpi)))
+        });
+        let Some((x, y)) = point else { return Caret { line: 0, ch: 0 } };
+        let column = match self.press_caret {
+            Some(start) => self.text_column(start.line),
+            None => self.sidenote_at(x, y).filter(|note| !note.lines.is_empty())
+                .map_or_else(|| 0..self.body_line_count(), |note| note.lines.clone()),
+        };
+        let x = if column.start == 0 { self.unpan_x(x, y) } else { x };
+        let mut caret = caret_at(&self.sel_index[column.clone()], x, y);
+        caret.line += column.start;
+        caret
     }
 
     fn unpan_x(&self, x: Pt, y: Pt) -> Pt {
@@ -7196,7 +7603,7 @@ impl View {
     /// at, which is where its prose is hit too.
     fn cell_under(&self, x: f32, y: f32) -> Option<(usize, usize, usize)> {
         let (x, y) = self.page_point(x, y)?;
-        if self.table_rail_at(x, y).is_some() { return None; }
+        if self.sidenote_at(x, y).is_some() || self.table_rail_at(x, y).is_some() { return None; }
         let at = crate::cells::cell_at(&self.cells, self.unpan_x(x, y), y)?;
         crate::cells::grid_of(&self.cells, at)
     }
@@ -7206,7 +7613,7 @@ impl View {
     /// is asked of the line it is on: the cell under a point inside that line is the
     /// cell the caret is in.
     fn cell_at_caret(&self) -> Option<(usize, usize, usize)> {
-        let line = self.sel_index.get(self.caret?.line)?;
+        let line = self.sel_index[..self.body_line_count()].get(self.caret?.line)?;
         let x = line.xs.first().copied().unwrap_or(0.0) + 1.0;
         let at = crate::cells::cell_at(&self.cells, x, line.y + line.h * 0.5)?;
         crate::cells::grid_of(&self.cells, at)
@@ -7239,7 +7646,7 @@ impl View {
     /// letting an edge start one half way through a selection would turn the next pointer
     /// message into a document-start caret. Cross-page selection is a separate gesture.
     fn edge_step(&self, y: f32) -> Option<Pt> {
-        if self.reading_mode == ReadingMode::Stack { return None; }
+        if self.is_paged() { return None; }
         edge_scroll_step(y, top_bar_height(self.dpi), self.content_bottom())
     }
 
@@ -7351,7 +7758,15 @@ impl View {
                 (c, c)
             }
         };
-        let to = next_caret(&self.sel_index, focus, m);
+        let to = if matches!(m, Motion::Up | Motion::Down) {
+            let column = self.text_column(focus.line);
+            let local = Caret { line: focus.line - column.start, ch: focus.ch };
+            let mut moved = next_caret(&self.sel_index[column.clone()], local, m);
+            moved.line += column.start;
+            moved
+        } else {
+            next_caret(&self.sel_index, focus, m)
+        };
         self.caret = Some(to);
         self.selection = (to != anchor).then_some(Selection { from: anchor, to });
         // An arrow key is a reader moving through the text, which is the one thing a
@@ -7380,8 +7795,8 @@ impl View {
     /// everywhere else.
     fn scroll_page(&mut self, m: Motion, step: Pt, hwnd: HWND) -> bool {
         match m {
-            Motion::Up if self.reading_mode == ReadingMode::Stack => self.page_command(-1, hwnd),
-            Motion::Down if self.reading_mode == ReadingMode::Stack => self.page_command(1, hwnd),
+            Motion::Up if self.is_paged() => self.page_command(-1, hwnd),
+            Motion::Down if self.is_paged() => self.page_command(1, hwnd),
             Motion::Up => self.scroll_by(-step),
             Motion::Down => self.scroll_by(step),
             Motion::Home | Motion::DocStart => self.go_to_end(true),
@@ -7395,8 +7810,8 @@ impl View {
     /// starting point.
     fn go_to_end(&mut self, top: bool) {
         self.cancel_page_transition();
-        if self.reading_mode == ReadingMode::Stack {
-            let index = if top { 0 } else { self.page_count().saturating_sub(1) };
+        if self.is_paged() {
+            let index = if top { 0 } else { self.max_page_index() };
             if let Some(scroll) = self.page_start(index) {
                 self.scroll = scroll;
             }
@@ -7411,9 +7826,12 @@ impl View {
         self.cancel_page_transition();
         let Some(l) = self.sel_index.get(c.line) else { return };
         let k = scale_of(self.dpi);
-        if self.reading_mode == ReadingMode::Stack {
+        if self.is_paged() {
             let y = l.y / k;
-            let index = page_index_at(&self.page_starts, y);
+            let mut index = page_index_at(&self.page_starts, y);
+            if self.spread_two_up() {
+                index &= !1;
+            }
             if let Some(scroll) = self.page_start(index) {
                 self.scroll = scroll;
             }
@@ -7446,11 +7864,16 @@ impl View {
     /// so there the hit's own page is the answer, as it is for a caret.
     fn scroll_to_hit(&mut self, hit: Selection) {
         self.cancel_page_transition();
-        self.reveal_wide_hit(hit);
+        if hit.from.line < self.body_line_count() {
+            self.reveal_wide_hit(hit);
+        }
         let Some(l) = self.sel_index.get(hit.from.line) else { return };
         let k = scale_of(self.dpi);
-        if self.reading_mode == ReadingMode::Stack {
-            let index = page_index_at(&self.page_starts, l.y / k);
+        if self.is_paged() {
+            let mut index = page_index_at(&self.page_starts, l.y / k);
+            if self.spread_two_up() {
+                index &= !1;
+            }
             if let Some(scroll) = self.page_start(index) {
                 self.scroll = scroll;
             }
@@ -7534,7 +7957,7 @@ impl View {
                         self.pending_heading = Some(at);
                         if same { self.history.leave(from.clone()); }
                     } else if let Some(top) = self.anchor_tops.get(at) {
-                        self.scroll = if self.reading_mode == ReadingMode::Stack {
+                        self.scroll = if self.is_paged() {
                             *top
                         } else {
                             (*top - self.theme.base).max(0.0)
@@ -7560,7 +7983,7 @@ impl View {
         let Some(top) = top else { return };
         self.cancel_page_transition();
         let from = self.here();
-        self.scroll = if self.reading_mode == ReadingMode::Stack {
+        self.scroll = if self.is_paged() {
             top
         } else {
             (top - self.theme.base).max(0.0)
@@ -7671,10 +8094,14 @@ impl View {
             face: self.theme.face,
             measure: self.theme.measure,
             reading_mode: self.reading_mode,
-            page: self.current_page_index(),
+            margin_outline: self.margin_outline,
+            sidenotes: self.sidenotes_enabled,
+            paper_frame: self.paper_frame,
+            page: if self.spread_two_up() { self.spread_base_index() } else { self.current_page_index() },
+            page_step: self.page_step(),
             page_count: self.page_count(),
             status: self.status,
-            headings: outline(&self.doc, self.anchor_tops.len()),
+            headings: self.outline.headings[..self.margin_outline_heading_count()].to_vec(),
             offered: TextFace::ALL.iter().map(|f| face_drawable(&self.font, f)).collect(),
         };
         self.run_menu(hwnd, &menu_items(&state), x, y);
@@ -7851,7 +8278,23 @@ impl View {
             }
             Command::ZoomReset => self.zoom_to(Zoom::DESIGN, hwnd),
             Command::TogglePageMode => self.toggle_reading_mode(hwnd),
-            Command::PageMode(stack) => self.set_reading_mode(stack, hwnd),
+            Command::ToggleSpreadMode => self.toggle_spread_mode(hwnd),
+            Command::PageMode(mode) => self.set_reading_mode(mode, hwnd),
+            Command::MarginOutline(on) => {
+                self.margin_outline = on;
+                crate::settings::record_margin_outline(on);
+                let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+            }
+            Command::Sidenotes(on) => {
+                crate::settings::record_sidenotes(on);
+                self.set_sidenotes(on);
+                let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+            }
+            Command::PaperFrame(on) => {
+                self.paper_frame = on;
+                crate::settings::record_paper_frame(on);
+                let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+            }
             Command::PreviousPage => self.page_command(-1, hwnd),
             Command::NextPage => self.page_command(1, hwnd),
             Command::Face(i) => self.set_face(i, hwnd),
@@ -8253,6 +8696,7 @@ impl View {
     /// Every path that builds a document goes through here, so the status bar can never
     /// be reading numbers taken from a version of the text that is no longer on screen.
     fn set_doc(&mut self, doc: Document) {
+        self.outline = DocumentOutline::new(&doc);
         self.doc = Arc::new(doc);
         self.counts = self.doc.counts();
     }
@@ -8474,7 +8918,7 @@ impl View {
         if let Some(path) = self.path.as_deref() {
             crate::settings::record_document(path, crate::settings::DocumentSettings {
                 line_breaks: self.line_break_override, plain: self.plain_override,
-                source: self.source_view, page_stack: self.reading_mode == ReadingMode::Stack,
+                source: self.source_view, reading_mode: self.reading_mode,
                 text: self.text_options, encoding: self.encoding,
             });
         }
@@ -8655,11 +9099,15 @@ impl View {
     }
 
     fn snap_to_page(&mut self) {
-        if self.reading_mode == ReadingMode::Stack && !self.page_starts.is_empty() {
+        if self.is_paged() && !self.page_starts.is_empty() {
             // The place the snap is about to move off, which is the reader's own: a page's
             // first line is where the stack shows them, not where they were reading.
             let place = anchor_at(&self.sel_index, self.scroll, scale_of(self.dpi));
-            let index = self.current_page_index();
+            let index = if self.spread_two_up() {
+                self.spread_base_index()
+            } else {
+                self.current_page_index()
+            };
             if let Some(top) = self.page_start(index) {
                 self.scroll = top;
                 self.page_place = place.map(|anchor| (top, anchor));
@@ -8689,8 +9137,8 @@ impl View {
 
     /// A relayout can leave the offset past the end of a document that has just grown.
     fn clamp_scroll(&mut self) {
-        if self.reading_mode == ReadingMode::Stack {
-            if let Some(last) = self.page_starts.last().copied() {
+        if self.is_paged() {
+            if let Some(last) = self.page_start(self.max_page_index()).or_else(|| self.page_starts.last().copied()) {
                 self.scroll = self.scroll.clamp(0.0, last);
             }
             return;
@@ -8930,6 +9378,7 @@ impl View {
                 page_w,
                 dpi: self.dpi,
                 hyphenate: self.hyphenator.is_some(),
+                layout: ReaderLayout { mode: self.reading_mode, sidenotes: self.sidenotes_enabled },
             },
         );
         // The page on screen is the beginning of the document as it is being laid
@@ -8950,6 +9399,9 @@ impl View {
         self.wide_regions.clear();
         self.anchor_tops.clear();
         self.note_tops.clear();
+        self.sidenotes.clear();
+        self.page_left = 0.0;
+        self.page_column = 0.0;
         self.page_starts.clear();
         self.selection = None;
         self.press_caret = None;
@@ -9059,6 +9511,10 @@ impl View {
                     self.content_h = finals.height;
                     self.note_tops = finals.note_tops;
                     self.anchor_tops = finals.anchor_tops;
+                    self.sidenotes = finals.margin.install(&mut self.sel_index, &mut self.hotspots);
+                    self.sel_version += 1;
+                    self.page_left = finals.left;
+                    self.page_column = finals.column;
                     self.repaginate_reader();
                     self.layout_job = None;
                     // The hits are places in lines that have just been built, so the
@@ -9142,7 +9598,7 @@ impl View {
             math,
             diagrams,
         );
-        let page = build_ops(
+        let page = build_ops_with(
             &mut self.font,
             &self.theme,
             &self.doc,
@@ -9150,6 +9606,7 @@ impl View {
             self.dpi,
             &mut objects,
             self.hyphenator,
+            ReaderLayout { mode: self.reading_mode, sidenotes: self.sidenotes_enabled },
         );
         // A relayout moves the notes, so a jump still held down from before would now
         // point at a paragraph rather than at a footnote. An open note goes with them:
@@ -9172,6 +9629,9 @@ impl View {
         self.wide_offset = 0.0;
         self.note_tops = page.note_tops;
         self.anchor_tops = page.anchor_tops;
+        self.sidenotes = page.sidenotes;
+        self.page_left = page.left;
+        self.page_column = page.column;
         // A selection is a pair of places in the old wrapping. Lines have moved, so
         // the words they named are elsewhere, and holding on to the range would show
         // the reader ink they never dragged over.
@@ -9209,7 +9669,7 @@ impl View {
         }
         if let Some(at) = self.pending_heading.take() {
             if let Some(top) = self.anchor_tops.get(at) {
-                self.scroll = if self.reading_mode == ReadingMode::Stack { *top }
+                self.scroll = if self.is_paged() { *top }
                     else { (*top - self.theme.base).max(0.0) };
                 self.snap_to_page();
                 self.remember_reading();
@@ -9495,7 +9955,10 @@ impl View {
 
     /// The line the window is looking at, which is where a search begins.
     fn top_line(&self) -> Option<usize> {
-        top_line_in(&self.sel_index, scroll_dip(self.scroll, self.dpi))
+        let top = scroll_dip(self.scroll, self.dpi);
+        let body = self.body_line_count();
+        top_line_in(&self.sel_index[..body], top)
+            .or_else(|| top_line_in(&self.sel_index[body..], top).map(|line| body + line))
     }
 
     /// `Enter`, and `Shift`+`Enter`: walk the hits the search has already found, bringing
@@ -9597,9 +10060,9 @@ impl View {
 struct Ctx<'a> {
     theme: &'a Theme,
     styles: &'a [AppStyle],
-    /// The page's own width, in points -- the client a wide table's reach is
-    /// judged against, which is where its pannable overflow begins.
-    client_pt: Pt,
+    /// Left edge and width of the viewport a table can use, in document points.
+    table_left: Pt,
+    table_width: Pt,
     /// Typeset formulas, by cache index. Layout only reads this; interning wrote it.
     math: &'a MathStore,
     /// The diagrams this pass's fences were typeset into, read the same way.
@@ -10825,8 +11288,70 @@ impl View {
         (self.client_h - self.status_h()).max(top_bar_height(self.dpi) + 1.0)
     }
 
+    fn is_paged(&self) -> bool {
+        matches!(self.reading_mode, ReadingMode::Stack | ReadingMode::Spread)
+    }
+
     fn page_stack_layout(&self) -> PageStackLayout {
-        page_stack_layout_for(self.client_w, self.content_bottom(), self.content_dx(), top_bar_height(self.dpi))
+        let max_paper_w = if self.page_column > 1.0 && self.resize_preview.is_none() {
+            let k = scale_of(self.dpi);
+            Some(stack_paper_cap(self.page_column * k, self.theme.base * k))
+        } else {
+            None
+        };
+        page_stack_layout_for_paper(
+            self.client_w,
+            self.content_bottom(),
+            self.content_dx(),
+            top_bar_height(self.dpi),
+            max_paper_w,
+        )
+    }
+
+    fn spread_layout(&self) -> SpreadLayout {
+        let k = scale_of(self.dpi);
+        spread_layout_for(
+            self.client_w,
+            self.content_bottom(),
+            self.content_dx(),
+            top_bar_height(self.dpi),
+            self.page_column * k,
+            self.theme.base * k,
+        )
+    }
+
+    fn spread_two_up(&self) -> bool {
+        self.reading_mode == ReadingMode::Spread && self.spread_layout().right_card.is_some()
+    }
+
+    fn page_step(&self) -> usize {
+        if self.spread_two_up() { 2 } else { 1 }
+    }
+
+    fn spread_base_index(&self) -> usize {
+        self.current_page_index() & !1
+    }
+
+    fn max_page_index(&self) -> usize {
+        let last = self.page_count().saturating_sub(1);
+        if self.spread_two_up() { last & !1 } else { last }
+    }
+
+    fn stack_tx(&self, layout: &PageStackLayout) -> f32 {
+        if self.page_column > 1.0 && self.resize_preview.is_none() {
+            let k = scale_of(self.dpi);
+            let (prose_left, _) = self.prose_span_dip();
+            let pad_x = text_inset(layout.width, self.page_column * k);
+            layout.left + pad_x - prose_left
+        } else {
+            let page_w = (self.client_w - self.content_dx()).max(1.0);
+            layout.left - (page_w - layout.width) * 0.5 + self.resize_page_shift()
+        }
+    }
+
+    fn spread_leaf_tx(&self, card: D2D_RECT_F, leaf_pad_x: f32) -> f32 {
+        let (prose_left, _) = self.prose_span_dip();
+        card.left + leaf_pad_x - prose_left
     }
 
     /// How far through the document the reader is, in whole percent.
@@ -10897,7 +11422,17 @@ impl View {
                 }
                 crate::settings::STATUS_PROGRESS => Some(format!("{}%", self.progress_percent())),
                 crate::settings::STATUS_PAGE => {
-                    Some(format!("{} / {}", self.current_page_index() + 1, self.page_count()))
+                    let count = self.page_count();
+                    if self.spread_two_up() {
+                        let base = self.spread_base_index();
+                        if base + 1 < count {
+                            Some(format!("{}–{} / {}", base + 1, base + 2, count))
+                        } else {
+                            Some(format!("{} / {}", base + 1, count))
+                        }
+                    } else {
+                        Some(format!("{} / {}", self.current_page_index() + 1, count))
+                    }
                 }
                 crate::settings::STATUS_CHAPTER => self.chapter_label(),
                 crate::settings::STATUS_PARAGRAPHS => Some(group_digits(counts.paragraphs)),
@@ -10919,12 +11454,41 @@ impl View {
         self.page_stack_layout().content_height / scale_of(self.dpi)
     }
 
+    fn active_page_height(&self) -> Pt {
+        if self.reading_mode == ReadingMode::Spread {
+            self.spread_layout().content_height / scale_of(self.dpi)
+        } else {
+            self.stack_page_height()
+        }
+    }
+
     fn repaginate_reader(&mut self) {
         let k = scale_of(self.dpi);
-        let height = self.stack_page_height();
-        let bands = table_page_bands(&self.sel_index, &self.ops, &self.cells, height * k);
-        self.page_starts = reader_pages(&bands, &self.table_headers, &self.anchor_tops, self.content_h, height, k)
+        let height = self.active_page_height();
+        let overlap = if self.reading_mode == ReadingMode::Spread { 0 } else { PAGE_OVERLAP_LINES };
+        let body = &self.sel_index[..self.body_line_count()];
+        let mut bands = table_page_bands(body, &self.ops, &self.cells, height * k);
+        let mut margin_tail = false;
+        if !self.sidenotes.is_empty() {
+            let body_bottom = bands.iter().map(|band| band.1).fold(0.0, f32::max);
+            for note in &self.sidenotes {
+                if (note.y + note.height) * k <= body_bottom { continue; }
+                for (top, bottom) in page_bands(&self.sel_index[note.lines.clone()], &note.ops) {
+                    if bottom > body_bottom {
+                        bands.push((top.max(body_bottom), bottom));
+                        margin_tail = true;
+                    }
+                }
+            }
+        }
+        self.page_starts = reader_pages_with_overlap(&bands, &self.table_headers, &self.anchor_tops, self.content_h, height, k, overlap)
             .into_iter().map(|stop| stop.top).collect();
+        if margin_tail {
+            let view_h = (self.content_bottom() - top_bar_height(self.dpi)).max(1.0) / k;
+            let end = max_scroll_of(self.content_h, self.theme.base, view_h);
+            self.page_starts.truncate(self.page_starts.partition_point(|&top| top < end));
+            self.page_starts.push(end);
+        }
     }
 
     fn current_page_index(&self) -> usize {
@@ -10950,26 +11514,51 @@ impl View {
             .map_or(0.0, |header| header.height * scale_of(self.dpi))
     }
 
+    fn spread_page_content_height(&self, index: usize) -> f32 {
+        let layout = self.spread_layout();
+        let header_height = self.spread_page_header_height(index);
+        page_content_height_for(&self.page_starts, index, scale_of(self.dpi), layout.content_height - header_height)
+    }
+
+    fn spread_page_header_height(&self, index: usize) -> Pt {
+        self.page_start(index).and_then(|top| repeated_header(&self.table_headers, top, self.active_page_height()))
+            .map_or(0.0, |header| header.height * scale_of(self.dpi))
+    }
+
     fn page_button_rect(&self, button: PageButton) -> D2D_RECT_F {
+        if self.reading_mode == ReadingMode::Spread {
+            let spread = self.spread_layout();
+            let book_right = spread.right_card.unwrap_or(spread.left_card).right;
+            let center = (spread.left_card.left + book_right) * 0.5;
+            let top = spread.left_card.bottom - PAGE_FOOTER_H + 3.0;
+            let half_label = 46.0;
+            let (left, right) = match button {
+                PageButton::Previous => (center - half_label - PAGE_BUTTON_W, center - half_label),
+                PageButton::Next => (center + half_label, center + half_label + PAGE_BUTTON_W),
+            };
+            return D2D_RECT_F { left, top, right, bottom: top + PAGE_BUTTON_W - 6.0 };
+        }
         let layout = self.page_stack_layout();
         let center = layout.left + layout.width * 0.5;
         let top = layout.top + layout.height - PAGE_FOOTER_H + 3.0;
+        let half_label = 38.0;
         let (left, right) = match button {
-            PageButton::Previous => (center - PAGE_BUTTON_W - 12.0, center - 12.0),
-            PageButton::Next => (center + 12.0, center + PAGE_BUTTON_W + 12.0),
+            PageButton::Previous => (center - half_label - PAGE_BUTTON_W, center - half_label),
+            PageButton::Next => (center + half_label, center + half_label + PAGE_BUTTON_W),
         };
         D2D_RECT_F { left, top, right, bottom: top + PAGE_BUTTON_W - 6.0 }
     }
 
     fn page_button_enabled(&self, button: PageButton, index: usize) -> bool {
+        let base = if self.spread_two_up() { index & !1 } else { index };
         match button {
-            PageButton::Previous => index > 0,
-            PageButton::Next => index + 1 < self.page_count(),
+            PageButton::Previous => base > 0,
+            PageButton::Next => base + self.page_step() < self.page_count(),
         }
     }
 
     fn page_button_at(&self, x: f32, y: f32) -> Option<PageButton> {
-        if self.reading_mode != ReadingMode::Stack || self.page_transition.is_some() {
+        if !self.is_paged() || self.page_transition.is_some() {
             return None;
         }
         let index = self.current_page_index();
@@ -11208,6 +11797,282 @@ impl View {
         }
         let row = ((y - self.tree_row_top()) / (TREE_ROW_H * unit_px(self.dpi))) as usize;
         self.tree_rows().nth(row)
+    }
+
+    fn sidenote_visible(&self, note: usize) -> bool {
+        if self.reading_mode != ReadingMode::Scroll {
+            return false;
+        }
+        let Some(sn) = self.sidenotes.iter().find(|s| s.note == note) else {
+            return false;
+        };
+        let view_h = (self.content_bottom() - top_bar_height(self.dpi)).max(1.0) / scale_of(self.dpi);
+        sn.y + sn.height > self.scroll && sn.y < self.scroll + view_h
+    }
+
+    fn sidenote_at(&self, x: f32, y: f32) -> Option<&Sidenote> {
+        let k = scale_of(self.dpi);
+        let index = self.sidenotes.partition_point(|note| (note.y + note.height) * k < y);
+        self.sidenotes.get(index).filter(|note|
+            y >= note.y * k && x >= note.left * k && x <= (note.left + note.width) * k)
+    }
+
+    fn body_line_count(&self) -> usize {
+        self.sidenotes.first().map_or(self.sel_index.len(), |note| note.lines.start)
+    }
+
+    fn text_column(&self, line: usize) -> std::ops::Range<usize> {
+        let index = self.sidenotes.partition_point(|note| note.lines.end <= line);
+        self.sidenotes.get(index).filter(|note| note.lines.contains(&line))
+            .map_or_else(|| 0..self.body_line_count(), |note| note.lines.clone())
+    }
+
+    fn prose_span_dip(&self) -> (f32, f32) {
+        let k = scale_of(self.dpi);
+        if self.page_column > 0.0 {
+            return (self.page_left * k, (self.page_left + self.page_column) * k);
+        }
+        let client_w = (self.client_w - self.content_dx()).max(1.0);
+        let client_pt = (client_w / k).max(1.0);
+        let margin = (self.theme.base * MARGIN_EM).min(client_pt * 0.15);
+        let avail = client_pt - margin * 2.0;
+        let column = (self.theme.max_measure_em * self.theme.base).min(avail);
+        let left = margin + (avail - column) * 0.5;
+        (left * k, (left + column) * k)
+    }
+
+    fn scroll_paper_rect(&self) -> Option<D2D_RECT_F> {
+        if self.reading_mode != ReadingMode::Scroll {
+            return None;
+        }
+        let k = scale_of(self.dpi);
+        let content_dx = self.content_dx();
+        let page_dx = content_dx + self.resize_page_shift();
+        let (prose_left_dip, prose_right_dip) = self.prose_span_dip();
+        let right_dip = self.sidenotes.first().map_or(prose_right_dip, |s| (s.left + s.width) * k);
+        scroll_paper_rect_for(
+            content_dx,
+            self.client_w,
+            page_dx + prose_left_dip,
+            page_dx + right_dip,
+            top_bar_height(self.dpi),
+            self.content_bottom(),
+            self.theme.base * k,
+            !self.sidenotes.is_empty(),
+            self.paper_frame,
+        )
+    }
+
+    fn margin_outline_heading_count(&self) -> usize {
+        self.anchor_tops.len().min(self.outline.headings.len())
+    }
+
+    fn margin_outline_rect(&self) -> Option<D2D_RECT_F> {
+        let anchor_left = if self.reading_mode == ReadingMode::Stack {
+            self.page_stack_layout().left
+        } else if let Some(paper) = self.scroll_paper_rect() {
+            paper.left
+        } else {
+            let (prose_left_dip, _) = self.prose_span_dip();
+            self.content_dx() + self.resize_page_shift() + prose_left_dip
+        };
+        margin_outline_rect_for(
+            self.content_dx(),
+            anchor_left,
+            top_bar_height(self.dpi),
+            self.content_bottom(),
+            unit_px(self.dpi),
+            self.margin_outline_heading_count(),
+            self.margin_outline,
+            self.tree_visible,
+            self.reading_mode,
+        )
+    }
+
+    fn margin_outline_rows_range(&self, rect: D2D_RECT_F, count: usize) -> (f32, f32, f32, f32) {
+        let scale = unit_px(self.dpi);
+        let rows_top = rect.top + OUTLINE_HEADER_H * scale + 4.0 * scale;
+        let row_h = OUTLINE_ROW_H * scale;
+        let view_h = (rect.bottom - rows_top).max(1.0);
+        let max_scroll = (count as f32 * row_h - view_h).max(0.0);
+        (rows_top, row_h, self.outline_scroll.clamp(0.0, max_scroll), max_scroll)
+    }
+
+    fn margin_outline_at(&self, x: f32, y: f32) -> Option<usize> {
+        let rect = self.margin_outline_rect()?;
+        let count = self.margin_outline_heading_count();
+        let (rows_top, row_h, scroll, _) = self.margin_outline_rows_range(rect, count);
+        if x < rect.left || x > rect.right || y < rows_top || y > rect.bottom {
+            return None;
+        }
+        let idx = ((y - rows_top + scroll) / row_h).floor() as isize;
+        if idx >= 0 && (idx as usize) < count {
+            Some(idx as usize)
+        } else {
+            None
+        }
+    }
+
+    fn scroll_margin_outline(&mut self, x: f32, y: f32, ticks: f32) -> bool {
+        let Some(rect) = self.margin_outline_rect() else { return false };
+        if x < rect.left || x > rect.right || y < rect.top || y > rect.bottom {
+            return false;
+        }
+        let count = self.margin_outline_heading_count();
+        let (_, row_h, scroll, max_scroll) = self.margin_outline_rows_range(rect, count);
+        if max_scroll <= 0.0 || ticks == 0.0 {
+            return false;
+        }
+        let next = (scroll - ticks / 120.0 * row_h * 2.0).clamp(0.0, max_scroll);
+        let moved = (next - self.outline_scroll).abs() > 0.1;
+        self.outline_scroll = next;
+        moved
+    }
+
+    unsafe fn draw_desk_backdrop(&self, target: &ID2D1RenderTarget, rect: D2D_RECT_F) {
+        let color = d2d(desk_color(&self.palette));
+        if let Ok(brush) = unsafe { target.CreateSolidColorBrush(&color, None) } {
+            unsafe { target.FillRectangle(&rect, &brush); }
+        }
+    }
+
+    unsafe fn draw_scroll_paper(&self, target: &ID2D1RenderTarget, paper: D2D_RECT_F) {
+        let mut shadow_color = d2d(self.palette.page_shadow);
+        shadow_color.a = 0.05;
+        if let Ok(shadow) = unsafe { target.CreateSolidColorBrush(&shadow_color, None) } {
+            let band = 4.0 * unit_px(self.dpi);
+            unsafe {
+                target.FillRectangle(&D2D_RECT_F {
+                    left: paper.left - band, top: paper.top, right: paper.left, bottom: paper.bottom,
+                }, &shadow);
+                target.FillRectangle(&D2D_RECT_F {
+                    left: paper.right, top: paper.top, right: paper.right + band, bottom: paper.bottom,
+                }, &shadow);
+            }
+        }
+        if let Some(surface) = self.brushes.get(&ColorRole::PageSurface) {
+            unsafe { target.FillRectangle(&paper, surface); }
+        }
+        let mut edge_color = d2d(self.palette.page_shadow);
+        edge_color.a = 0.14;
+        if let Ok(edge) = unsafe { target.CreateSolidColorBrush(&edge_color, None) } {
+            let stroke = unit_px(self.dpi).max(1.0);
+            unsafe {
+                target.DrawLine(
+                    Vector2::new(paper.left, paper.top),
+                    Vector2::new(paper.left, paper.bottom),
+                    &edge, stroke, None,
+                );
+                target.DrawLine(
+                    Vector2::new(paper.right, paper.top),
+                    Vector2::new(paper.right, paper.bottom),
+                    &edge, stroke, None,
+                );
+            }
+        }
+    }
+
+    unsafe fn draw_margin_outline(&mut self, target: &ID2D1RenderTarget) {
+        let Some(rect) = self.margin_outline_rect() else { return };
+        let scale = unit_px(self.dpi);
+        let headings = &self.outline.headings[..self.margin_outline_heading_count()];
+        let min_level = self.outline.min_level;
+        let (rows_top, row_h, scroll, _) = self.margin_outline_rows_range(rect, headings.len());
+        self.outline_scroll = scroll;
+        let muted = self.brushes.get(&ColorRole::Muted).cloned();
+        let text_brush = self.brushes.get(&ColorRole::Text).cloned();
+        let accent = self.brushes.get(&ColorRole::Accent).cloned();
+        let rule = self.brushes.get(&ColorRole::TableRule).cloned();
+        if let Some(ink) = muted.as_ref() {
+            let title = i18n::t(self.lang, Key::MenuContents);
+            let room = (rect.right - rect.left - 10.0 * scale).max(0.0);
+            if room > 0.0 {
+                if let Some((layout, _, box_h)) = self.font.ui_label(title, "Segoe UI", 11.5 * scale, room) {
+                    let y = rect.top + (OUTLINE_HEADER_H * scale - box_h) * 0.5;
+                    unsafe {
+                        target.DrawTextLayout(
+                            Vector2::new(rect.left + 10.0 * scale, y),
+                            &layout,
+                            ink,
+                            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        );
+                    }
+                }
+            }
+        }
+        let rail_bottom = (rows_top + headings.len() as f32 * row_h - scroll - 4.0 * scale).min(rect.bottom - 2.0 * scale);
+        if rail_bottom > rows_top + 2.0 * scale {
+            if let Some(rail) = rule.as_ref() {
+                let rx = rect.left + 1.0 * scale;
+                unsafe {
+                    target.DrawLine(
+                        Vector2::new(rx, rows_top + 2.0 * scale),
+                        Vector2::new(rx, rail_bottom),
+                        rail,
+                        1.0 * scale,
+                        None,
+                    );
+                }
+            }
+        }
+        let current_scroll = if self.is_paged() {
+            self.page_start(self.current_page_index()).unwrap_or(self.scroll)
+        } else {
+            self.scroll
+        };
+        let active = active_heading_index(&self.anchor_tops, current_scroll, self.theme.base * 3.0);
+        let rows_clip = D2D_RECT_F {
+            left: rect.left,
+            top: rows_top,
+            right: rect.right,
+            bottom: rect.bottom,
+        };
+        unsafe {
+            target.PushAxisAlignedClip(&rows_clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        }
+        let first = (scroll / row_h).floor() as usize;
+        let end = ((rect.bottom - rows_top + scroll) / row_h).ceil() as usize;
+        for (i, heading) in headings.iter().enumerate().take(end).skip(first) {
+            let y = rows_top + i as f32 * row_h - scroll;
+            let is_active = i == active;
+            let is_hot = self.outline_hot == Some(i);
+            if is_active {
+                if let Some(bar) = accent.as_ref() {
+                    let bx = rect.left + 1.0 * scale;
+                    unsafe {
+                        target.DrawLine(
+                            Vector2::new(bx, y + 4.0 * scale),
+                            Vector2::new(bx, y + row_h - 4.0 * scale),
+                            bar,
+                            2.5 * scale,
+                            None,
+                        );
+                    }
+                }
+            }
+            let indent = heading.level.saturating_sub(min_level).min(3) as f32 * 10.0 * scale;
+            let text_x = rect.left + 10.0 * scale + indent;
+            let room = (rect.right - text_x - 4.0 * scale).max(0.0);
+            let brush = if is_active || is_hot { text_brush.as_ref() } else { muted.as_ref() };
+            if room > 0.0 {
+                if let Some(ink) = brush {
+                    if let Some((layout, _, box_h)) = self.font.ui_label(&heading.label, "Segoe UI", 12.5 * scale, room) {
+                        let ty = y + (row_h - box_h) * 0.5;
+                        unsafe {
+                            target.DrawTextLayout(
+                                Vector2::new(text_x, ty),
+                                &layout,
+                                ink,
+                                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        unsafe {
+            target.PopAxisAlignedClip();
+        }
     }
 
     unsafe fn draw_tree_panel(&mut self, target: &ID2D1RenderTarget) {
@@ -11596,7 +12461,7 @@ impl View {
     }
 
     fn thumb_hit(&self, x: f32, y: f32) -> bool {
-        if self.reading_mode == ReadingMode::Stack { return false; }
+        if self.is_paged() { return false; }
         match self.thumb_rect() {
             Some((tx, ty, _tw, th)) => {
                 let ty = ty + top_bar_height(self.dpi);
@@ -11673,11 +12538,15 @@ impl View {
         std::mem::swap(&mut page.pending_source, &mut self.pending_source);
         std::mem::swap(&mut page.source, &mut self.source);
         std::mem::swap(&mut page.doc, &mut self.doc);
+        std::mem::swap(&mut page.outline, &mut self.outline);
         std::mem::swap(&mut page.counts, &mut self.counts);
         std::mem::swap(&mut page.ops, &mut self.ops);
         self.ops_reach = op_reach(&self.ops);
         self.ops_sorted = self.ops.windows(2).all(|w| op_top(&w[0]) <= op_top(&w[1]));
         std::mem::swap(&mut page.reading_mode, &mut self.reading_mode);
+        std::mem::swap(&mut page.sidenotes, &mut self.sidenotes);
+        std::mem::swap(&mut page.page_left, &mut self.page_left);
+        std::mem::swap(&mut page.page_column, &mut self.page_column);
         std::mem::swap(&mut page.page_starts, &mut self.page_starts);
         std::mem::swap(&mut page.sel_index, &mut self.sel_index);
         std::mem::swap(&mut page.cells, &mut self.cells);
@@ -12262,7 +13131,7 @@ impl View {
         self.encoding = preferences.encoding;
         self.source = source;
         self.path = path;
-        self.reading_mode = if preferences.page_stack { ReadingMode::Stack } else { ReadingMode::Scroll };
+        self.reading_mode = preferences.reading_mode;
         if self.path.is_none() {
             crate::settings::clear_reading();
         }
@@ -12429,12 +13298,24 @@ impl View {
                 D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
             );
             self.draw_tree_panel(&target);
-            // The stack needs every page start, which a layout in progress does not
-            // have yet; the reader watches the page build as a scroll instead, and the
-            // stack is back the moment the layout finishes.
-            if self.reading_mode == ReadingMode::Stack && self.layout_job.is_none() {
+            let content_dx = self.content_dx();
+            // Paged modes (stack cards and open-book spread) share the desk backdrop
+            // and own pagination; continuous scroll keeps the flowing canvas below.
+            if self.is_paged() && self.layout_job.is_none() {
                 target.SetTransform(&Matrix3x2::identity());
-                self.draw_page_stack(&target);
+                let viewport = D2D_RECT_F {
+                    left: content_dx,
+                    top: top_bar_height(self.dpi),
+                    right: self.client_w,
+                    bottom: self.content_bottom(),
+                };
+                self.draw_desk_backdrop(&target, viewport);
+                self.draw_margin_outline(&target);
+                match self.reading_mode {
+                    ReadingMode::Stack => self.draw_page_stack(&target),
+                    ReadingMode::Spread => self.draw_page_spread(&target),
+                    ReadingMode::Scroll => {}
+                }
                 self.draw_preview(&target);
                 self.draw_note_bubble(&target);
                 target.PopAxisAlignedClip();
@@ -12446,13 +13327,28 @@ impl View {
                 if let Err(error) = target.EndDraw(None, None) { self.draw_failed(error.code()); }
                 return;
             }
-            let content_dx = self.content_dx();
             let page_dx = content_dx + self.resize_page_shift();
+            let scroll_paper = self.scroll_paper_rect();
+            if scroll_paper.is_some() {
+                let full_viewport = D2D_RECT_F {
+                    left: content_dx,
+                    top: top_bar_height(self.dpi),
+                    right: self.client_w,
+                    bottom: self.content_bottom(),
+                };
+                target.SetTransform(&Matrix3x2::identity());
+                self.draw_desk_backdrop(&target, full_viewport);
+            }
             target.PushAxisAlignedClip(&D2D_RECT_F {
                 left: content_dx, top: top_bar_height(self.dpi),
                 right: content_dx + reading_right(self.client_w - content_dx),
                 bottom: self.content_bottom(),
             }, D2D1_ANTIALIAS_MODE_ALIASED);
+            if let Some(paper) = scroll_paper {
+                self.draw_scroll_paper(&target, paper);
+            }
+            target.SetTransform(&Matrix3x2::identity());
+            self.draw_margin_outline(&target);
             target.SetTransform(&Matrix3x2::translation(page_dx, 0.0));
             let up = scroll_paint_offset(self.scroll, self.dpi);
             let top = scroll_dip(self.scroll, self.dpi);
@@ -12467,6 +13363,12 @@ impl View {
                 self.ops_sorted,
                 true,
             );
+            let k = scale_of(self.dpi);
+            for sn in &self.sidenotes {
+                if sn.y * k <= bottom && (sn.y + sn.height) * k >= top {
+                    self.draw_document(&target, &sn.ops, &[], up, top, bottom, false, false);
+                }
+            }
             self.draw_page_overlays(&target, up, top, bottom);
             self.draw_wide_controls(&target, up, top, bottom, false, true);
             target.PopAxisAlignedClip();
@@ -12630,9 +13532,13 @@ impl View {
         if let Some(surface) = self.brushes.get(&ColorRole::PageSurface) {
             target.FillRoundedRectangle(&rounded, surface);
         }
+        let mut border_color = d2d(self.palette.page_shadow);
+        border_color.a = if self.palette.dark { 0.22 } else { 0.12 };
+        if let Ok(border) = target.CreateSolidColorBrush(&border_color, None) {
+            target.DrawRoundedRectangle(&rounded, &border, unit_px(self.dpi).max(1.0), None);
+        }
 
-        let page_w = (self.client_w - self.content_dx()).max(1.0);
-        let tx = layout.left - (page_w - layout.width) * 0.5 + self.resize_page_shift();
+        let tx = self.stack_tx(&layout);
         let k = scale_of(self.dpi);
         let header = repeated_header(&self.table_headers, start, self.stack_page_height());
         let body_top = top + header.map_or(0.0, |header| header.height * k);
@@ -12684,11 +13590,40 @@ impl View {
         target.SetTransform(&Matrix3x2::identity());
     }
 
+    unsafe fn draw_centered_footer_label(
+        &self,
+        target: &ID2D1RenderTarget,
+        rect: D2D_RECT_F,
+        label: &str,
+        ink: &ID2D1SolidColorBrush,
+    ) {
+        let w = (rect.right - rect.left).max(1.0);
+        let h = (rect.bottom - rect.top).max(1.0);
+        if let Some((layout, box_w, box_h)) = self.font.ui_label(label, "Segoe UI", 12.0, w) {
+            let x = rect.left + (w - box_w) * 0.5;
+            let y = rect.top + (h - box_h) * 0.5;
+            target.DrawTextLayout(
+                Vector2::new(x, y),
+                &layout,
+                ink,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+            );
+        } else if let Some(format) = self.tab_format.as_ref() {
+            let text = utf16(label);
+            target.DrawText(
+                &text,
+                format,
+                &rect,
+                ink,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+    }
+
     unsafe fn draw_page_footer(&self, target: &ID2D1RenderTarget, index: usize) {
-        let Some(format) = self.tab_format.clone() else { return };
-        let muted = self.brushes.get(&ColorRole::Muted).cloned();
+        let Some(ink) = self.brushes.get(&ColorRole::Muted).cloned() else { return };
         let hover = self.brushes.get(&ColorRole::TabHover).cloned();
-        let Some(ink) = muted.as_ref() else { return };
         for (button, glyph) in [(PageButton::Previous, "\u{2191}"), (PageButton::Next, "\u{2193}")] {
             let rect = self.page_button_rect(button);
             let enabled = self.page_button_enabled(button, index);
@@ -12703,33 +13638,220 @@ impl View {
                 let rounded = D2D1_ROUNDED_RECT { rect, radiusX: 8.0, radiusY: 8.0 };
                 target.FillRoundedRectangle(&rounded, fill);
             }
-            let text = utf16(glyph);
-            target.DrawText(
-                &text,
-                &format,
-                &rect,
-                ink,
-                D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                DWRITE_MEASURING_MODE_NATURAL,
-            );
+            self.draw_centered_footer_label(target, rect, glyph, &ink);
         }
         let layout = self.page_stack_layout();
         let label = format!("{} / {}", index + 1, self.page_count());
         let label_rect = D2D_RECT_F {
-            left: layout.left + layout.width * 0.5 - PAGE_BUTTON_W - 6.0,
-            top: layout.top + layout.height - PAGE_FOOTER_H + 5.0,
-            right: layout.left + layout.width * 0.5 + PAGE_BUTTON_W + 6.0,
-            bottom: layout.top + layout.height - 4.0,
+            left: layout.left + layout.width * 0.5 - 38.0,
+            top: layout.top + layout.height - PAGE_FOOTER_H + 3.0,
+            right: layout.left + layout.width * 0.5 + 38.0,
+            bottom: layout.top + layout.height - 3.0,
         };
-        let text = utf16(&label);
-        target.DrawText(
-            &text,
-            &format,
-            &label_rect,
-            ink,
-            D2D1_DRAW_TEXT_OPTIONS_CLIP,
-            DWRITE_MEASURING_MODE_NATURAL,
+        self.draw_centered_footer_label(target, label_rect, &label, &ink);
+    }
+
+    unsafe fn draw_page_spread(&mut self, target: &ID2D1RenderTarget) {
+        let layout = self.spread_layout();
+        let two_up = layout.right_card.is_some();
+        let base = if two_up {
+            self.spread_base_index()
+        } else {
+            self.current_page_index()
+        };
+        let count = self.page_count();
+        let book = D2D_RECT_F {
+            left: layout.left_card.left,
+            top: layout.left_card.top,
+            right: layout.right_card.unwrap_or(layout.left_card).right,
+            bottom: layout.left_card.bottom,
+        };
+        let rounded = D2D1_ROUNDED_RECT {
+            rect: book,
+            radiusX: 8.0,
+            radiusY: 8.0,
+        };
+        let mut shadow_color = d2d(self.palette.page_shadow);
+        shadow_color.a = if self.palette.dark { 0.34 } else { 0.16 };
+        if let Ok(shadow) = target.CreateSolidColorBrush(&shadow_color, None) {
+            let shadow_rect = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: book.left,
+                    top: book.top + 5.0,
+                    right: book.right,
+                    bottom: book.bottom + 5.0,
+                },
+                radiusX: 8.0,
+                radiusY: 8.0,
+            };
+            target.FillRoundedRectangle(&shadow_rect, &shadow);
+        }
+        target.PushAxisAlignedClip(&book, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        if let Some(surface) = self.brushes.get(&ColorRole::PageSurface) {
+            target.FillRoundedRectangle(&rounded, surface);
+        }
+        self.draw_spread_leaf(target, layout.left_card, layout.leaf_pad_x, layout.leaf_pad_y, base);
+        if let Some(right_card) = layout.right_card {
+            if base + 1 < count {
+                self.draw_spread_leaf(target, right_card, layout.leaf_pad_x, layout.leaf_pad_y, base + 1);
+            }
+            let spine_x = layout.left_card.right;
+            let base_shadow = d2d(self.palette.page_shadow);
+            let left_max_a = if self.palette.dark { 0.22 } else { 0.075 };
+            let steps = 10;
+            let left_span = 26.0;
+            let step_w = left_span / steps as f32;
+            for i in 0..steps {
+                let t = (i as f32 + 0.5) / steps as f32;
+                let mut col = base_shadow;
+                col.a = left_max_a * t * t * t;
+                if let Ok(brush) = target.CreateSolidColorBrush(&col, None) {
+                    let x0 = spine_x - left_span + i as f32 * step_w;
+                    target.FillRectangle(&D2D_RECT_F {
+                        left: x0, top: book.top, right: x0 + step_w + 0.5, bottom: book.bottom,
+                    }, &brush);
+                }
+            }
+            let right_max_a = if self.palette.dark { 0.13 } else { 0.045 };
+            let right_steps = 6;
+            let right_span = 14.0;
+            let r_step_w = right_span / right_steps as f32;
+            for i in 0..right_steps {
+                let t = 1.0 - (i as f32 + 0.5) / right_steps as f32;
+                let mut col = base_shadow;
+                col.a = right_max_a * t * t;
+                if let Ok(brush) = target.CreateSolidColorBrush(&col, None) {
+                    let x0 = spine_x + i as f32 * r_step_w;
+                    target.FillRectangle(&D2D_RECT_F {
+                        left: x0, top: book.top, right: x0 + r_step_w + 0.5, bottom: book.bottom,
+                    }, &brush);
+                }
+            }
+            if let Some(rule) = self.brushes.get(&ColorRole::TableRule) {
+                target.DrawLine(
+                    Vector2::new(spine_x, book.top),
+                    Vector2::new(spine_x, book.bottom),
+                    rule,
+                    unit_px(self.dpi).max(1.0),
+                    None,
+                );
+            }
+        }
+        target.SetTransform(&Matrix3x2::identity());
+        self.draw_spread_footer(target, &layout, base, count);
+        let mut border_color = d2d(self.palette.page_shadow);
+        border_color.a = if self.palette.dark { 0.24 } else { 0.12 };
+        if let Ok(border) = target.CreateSolidColorBrush(&border_color, None) {
+            target.DrawRoundedRectangle(&rounded, &border, unit_px(self.dpi).max(1.0), None);
+        }
+        target.PopAxisAlignedClip();
+        target.SetTransform(&Matrix3x2::identity());
+    }
+
+    unsafe fn draw_spread_leaf(
+        &self,
+        target: &ID2D1RenderTarget,
+        card: D2D_RECT_F,
+        leaf_pad_x: f32,
+        leaf_pad_y: f32,
+        index: usize,
+    ) {
+        let Some(start) = self.page_start(index) else { return };
+        let k = scale_of(self.dpi);
+        let tx = self.spread_leaf_tx(card, leaf_pad_x);
+        let top = card.top + leaf_pad_y;
+        let header = repeated_header(&self.table_headers, start, self.active_page_height());
+        let body_top = top + header.map_or(0.0, |h| h.height * k);
+        if let Some(header) = header {
+            let header_rect = D2D_RECT_F {
+                left: card.left,
+                top,
+                right: card.right,
+                bottom: body_top,
+            };
+            target.PushAxisAlignedClip(&header_rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            target.SetTransform(&Matrix3x2::translation(tx, 0.0));
+            let doc_top = header.y * k;
+            self.draw_document(
+                target,
+                &header.ops,
+                &[],
+                doc_top - top,
+                doc_top,
+                doc_top + header.height * k,
+                false,
+                true,
+            );
+            self.draw_wide_controls(target, doc_top - top, doc_top, doc_top + header.height * k, true, false);
+            target.PopAxisAlignedClip();
+        }
+        let up = start * k - body_top;
+        let content_height = self.spread_page_content_height(index);
+        let (band_top, band_bottom) = card_band(body_top, content_height, up);
+        let content_rect = D2D_RECT_F {
+            left: card.left,
+            top: body_top,
+            right: card.right,
+            bottom: body_top + content_height,
+        };
+        target.SetTransform(&Matrix3x2::identity());
+        target.PushAxisAlignedClip(&content_rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        target.SetTransform(&Matrix3x2::translation(tx, 0.0));
+        self.draw_document(
+            target,
+            &self.ops,
+            &self.ops_reach,
+            up,
+            band_top,
+            band_bottom,
+            self.ops_sorted,
+            true,
         );
+        self.draw_page_overlays(target, up, band_top, band_bottom);
+        self.draw_wide_controls(target, up, band_top, band_bottom, true, true);
+        target.PopAxisAlignedClip();
+        target.SetTransform(&Matrix3x2::identity());
+    }
+
+    unsafe fn draw_spread_footer(
+        &self,
+        target: &ID2D1RenderTarget,
+        layout: &SpreadLayout,
+        base: usize,
+        count: usize,
+    ) {
+        let Some(ink) = self.brushes.get(&ColorRole::Muted).cloned() else { return };
+        let hover = self.brushes.get(&ColorRole::TabHover).cloned();
+        for (button, glyph) in [(PageButton::Previous, "\u{2190}"), (PageButton::Next, "\u{2192}")] {
+            let rect = self.page_button_rect(button);
+            let enabled = self.page_button_enabled(button, base);
+            let fill = if enabled && self.page_pressed == Some(button) {
+                self.brushes.get(&ColorRole::PageShadow)
+            } else if enabled && self.page_hot == Some(button) {
+                hover.as_ref()
+            } else {
+                None
+            };
+            if let Some(fill) = fill {
+                let rounded = D2D1_ROUNDED_RECT { rect, radiusX: 8.0, radiusY: 8.0 };
+                target.FillRoundedRectangle(&rounded, fill);
+            }
+            self.draw_centered_footer_label(target, rect, glyph, &ink);
+        }
+        let book_right = layout.right_card.unwrap_or(layout.left_card).right;
+        let center = (layout.left_card.left + book_right) * 0.5;
+        let label = if layout.right_card.is_some() && base + 1 < count {
+            format!("{}–{} / {}", base + 1, base + 2, count)
+        } else {
+            format!("{} / {}", base + 1, count)
+        };
+        let label_rect = D2D_RECT_F {
+            left: center - 46.0,
+            top: layout.left_card.bottom - PAGE_FOOTER_H + 3.0,
+            right: center + 46.0,
+            bottom: layout.left_card.bottom - 3.0,
+        };
+        self.draw_centered_footer_label(target, label_rect, &label, &ink);
     }
 
     unsafe fn draw_preview(&mut self, target: &ID2D1RenderTarget) {
@@ -12900,7 +14022,8 @@ impl View {
             // A bubble grows to hold its content, so there is no window edge a
             // table inside it can overflow -- and nothing for a pan to reach:
             // the paint never shifts a bubble's ops.
-            client_pt: Pt::MAX / 4.0,
+            table_left: 0.0,
+            table_width: Pt::MAX / 4.0,
             math: store,
             diagrams: dstore,
             notes: &notes,
@@ -13105,7 +14228,7 @@ impl View {
             false,
         );
         target.PopAxisAlignedClip();
-        let restore = if self.reading_mode == ReadingMode::Stack {
+        let restore = if self.is_paged() {
             Matrix3x2::identity()
         } else {
             Matrix3x2::translation(self.content_dx(), 0.0)
@@ -13295,9 +14418,14 @@ impl View {
         }
     }
 
+    fn selection_x(&self, line: usize, x: f32, y: f32) -> f32 {
+        if line < self.body_line_count() { x + self.shift_at(x, y) } else { x }
+    }
+
     /// Draw the marks that belong to the current page only. They stay in the full
     /// document's line index, so a page change never renumbers a selection.
     unsafe fn draw_page_overlays(&self, target: &ID2D1RenderTarget, up: Pt, top: Pt, bottom: Pt) {
+        let marked = |s| selection_rects_at(&self.sel_index, s, |line, x, y| self.selection_x(line, x, y));
         if let Some(f) = self.find.as_ref() {
             // Draw the heavier rule last so it stays distinct where hits overlap.
             let others = f.marks.iter().enumerate().filter(|(i, _)| *i != f.focus);
@@ -13307,11 +14435,10 @@ impl View {
                 let brush = if focused { &self.focus_brush } else { &self.hit_brush };
                 let Some(brush) = brush.clone() else { continue };
                 let thickness = unit_px(self.dpi) * if focused { 2.5 } else { 1.25 };
-                for (x, y, w, h) in selection_rects(&self.sel_index, *m) {
+                for (x, y, w, h) in marked(*m) {
                     if y + h < top || y > bottom {
                         continue;
                     }
-                    let x = x + self.shift_at(x, y);
                     let base = y + h - up;
                     let r = D2D_RECT_F { left: x, top: base - thickness.min(h), right: x + w, bottom: base };
                     target.FillRectangle(&r, &brush);
@@ -13320,15 +14447,14 @@ impl View {
         }
         if let Some(s) = self.selection {
             if let Some(brush) = self.sel_brush.clone() {
-                for (x, y, w, h) in selection_rects(&self.sel_index, s) {
+                for (x, y, w, h) in marked(s) {
                     if y + h < top || y > bottom {
                         continue;
                     }
-                    let dx = self.shift_at(x, y);
                     let r = D2D_RECT_F {
-                        left: x + dx,
+                        left: x,
                         top: y - up,
-                        right: x + w + dx,
+                        right: x + w,
                         bottom: y + h - up,
                     };
                     target.FillRectangle(&r, &brush);
@@ -13355,11 +14481,11 @@ impl View {
             if let (Some(c), Some(brush)) = (self.caret, self.brushes.get(&ColorRole::Text).cloned()) {
                 if let Some((x, y, w, h)) = caret_rect(&self.sel_index, c) {
                     if y + h >= top && y <= bottom {
-                        let dx = self.shift_at(x, y);
+                        let x = self.selection_x(c.line, x, y);
                         let r = D2D_RECT_F {
-                            left: x + dx,
+                            left: x,
                             top: y - up,
-                            right: x + w + dx,
+                            right: x + w,
                             bottom: y + h - up,
                         };
                         target.FillRectangle(&r, &brush);
@@ -13422,7 +14548,7 @@ fn layout_table(
     mut y: Pt,
 ) -> Pt {
     let Out { ops, hots, sel, hyphens, wide, table_headers, table_spans, note_spans: _, math_texts, cells: boxes_out, capsules_drawn } = out;
-    let Ctx { theme, styles, client_pt, k, math, wide_limit, .. } = *ctx;
+    let Ctx { theme, styles, table_left, table_width, k, math, wide_limit, .. } = *ctx;
     let Blk { left: block_left, column, size, .. } = *blk;
     let mut spacing = Spacing::for_size(size);
     spacing.keep_korean_words = theme.keep_korean_words;
@@ -13533,7 +14659,7 @@ fn layout_table(
     // Centre the actual grid width, including the width left by unbreakable-word
     // floors after squeezing. Keep an overflowing grid's first column reachable.
     let left = if total > column + 0.01 {
-        (block_left - (total - column) * 0.5).max((size * MARGIN_EM * 0.25).min(block_left))
+        (block_left - (total - column) * 0.5).max((table_left + size * MARGIN_EM * 0.25).min(block_left))
     } else {
         block_left
     };
@@ -14044,7 +15170,7 @@ fn layout_table(
     // already holds whole -- one the squeeze brought back, or one whose natural
     // width the margins absorbed -- is fully visible where it stands, and slides
     // off its design for nothing, so it owns no region and no pan.
-    let right = reading_right(client_pt * k) / k;
+    let right = table_left + reading_right(table_width * k) / k;
     let hidden = (left + total) - right;
     if hidden > 0.0 {
         let index = wide.len();
@@ -15230,7 +16356,20 @@ fn reader_page_starts(sel: &[SelLine], ops: &[Op], anchors: &[Pt], height: Pt, p
 pub(crate) fn reader_pages(bands: &[(Pt, Pt)], headers: &[TableHeaderFragment], anchors: &[Pt], height: Pt, page_height: Pt, scale: Pt)
     -> Vec<PageStop>
 {
-    page_stops(bands, anchors, height, page_height, scale, PAGE_OVERLAP_LINES, |top| {
+    reader_pages_with_overlap(bands, headers, anchors, height, page_height, scale, PAGE_OVERLAP_LINES)
+}
+
+/// Paginate a document with a caller-chosen line overlap (zero for two-page spreads).
+pub(crate) fn reader_pages_with_overlap(
+    bands: &[(Pt, Pt)],
+    headers: &[TableHeaderFragment],
+    anchors: &[Pt],
+    height: Pt,
+    page_height: Pt,
+    scale: Pt,
+    overlap: usize,
+) -> Vec<PageStop> {
+    page_stops(bands, anchors, height, page_height, scale, overlap, |top| {
         repeated_header(headers, top, page_height).map_or(0.0, |header| header.height)
     })
 }
@@ -15941,6 +17080,7 @@ pub struct LayoutFinals {
     pub note_tops: Vec<Pt>,
     pub anchor_tops: Vec<Pt>,
     pub hyphens: HyphenCount,
+    margin: MarginLayout,
 }
 
 /// Where a layout hands its batches.
@@ -15997,6 +17137,20 @@ pub fn build_ops(
     objects: &mut Objects<'_>,
     hyphenator: Option<&Hyphenator>,
 ) -> Page {
+    build_ops_with(font, theme, doc, client_w, dpi, objects, hyphenator, ReaderLayout::default())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_ops_with(
+    font: &mut FontEngine,
+    theme: &Theme,
+    doc: &Document,
+    client_w: f32,
+    dpi: f32,
+    objects: &mut Objects<'_>,
+    hyphenator: Option<&Hyphenator>,
+    layout: ReaderLayout,
+) -> Page {
     let mut sink = PageSink {
         ops: Vec::new(),
         hots: Vec::new(),
@@ -16010,7 +17164,7 @@ pub fn build_ops(
         capsules_drawn: 0,
         finals: None,
     };
-    build_in_chunks(font, theme, doc, client_w, dpi, objects, hyphenator, &mut sink);
+    build_in_chunks_with(font, theme, doc, client_w, dpi, objects, hyphenator, layout, &mut sink);
     let finals = sink.finals.take().unwrap_or(LayoutFinals {
         height: 0.0,
         column: 0.0,
@@ -16018,7 +17172,9 @@ pub fn build_ops(
         note_tops: Vec::new(),
         anchor_tops: Vec::new(),
         hyphens: HyphenCount::default(),
+        margin: MarginLayout::default(),
     });
+    let sidenotes = finals.margin.install(&mut sink.sel, &mut sink.hots);
     // The table apparatus and the math text layer arrived batch by batch, so they
     // are read from the sink -- the finals' own copies were emptied the moment each
     // batch left, and reading them here handed the page four empty lists.
@@ -16039,6 +17195,7 @@ pub fn build_ops(
         math_texts: sink.math_texts,
         cells: sink.cells,
         capsules_drawn: sink.capsules_drawn,
+        sidenotes,
     }
 }
 
@@ -16085,7 +17242,7 @@ fn list_hangs(
 /// Lay a document out, handing each batch of the display list to `sink` as it is
 /// finished. The whole page, in one call, is [`build_ops`].
 #[allow(clippy::too_many_arguments)]
-pub fn build_in_chunks(
+fn build_in_chunks_with(
     font: &mut FontEngine,
     theme: &Theme,
     doc: &Document,
@@ -16093,6 +17250,7 @@ pub fn build_in_chunks(
     dpi: f32,
     objects: &mut Objects<'_>,
     hyphenator: Option<&Hyphenator>,
+    layout: ReaderLayout,
     sink: &mut dyn LayoutSink,
 ) {
     let k = scale_of(dpi);
@@ -16166,35 +17324,12 @@ pub fn build_in_chunks(
     // prepared. Everything else a block needs it can intern for itself, which is what
     // lets the page be prepared a window at a time below.
     let list_hang = list_hangs(font, theme, &mut styles, doc);
-    // The notes are the exception and are readied whole: they are set at the very end
-    // rather than in document order, their markers are the note size rather than the
-    // body size, and there are few enough of them that a window of them buys nothing.
-    let note_units: Vec<Vec<Prepared>> = doc
-        .footnotes
-        .iter()
-        .map(|note| {
-            note.blocks
-                .iter()
-                .enumerate()
-                .map(|(i, nb)| {
-                    // The number leads the note's first block. Later blocks are the
-                    // same note continuing, so they need no marker of their own.
-                    let set = Setting {
-                        marker: if i == 0 { format!("{}. ", note.number) } else { String::new() },
-                        size: Some(theme.note_body_size(nb.kind)),
-                        list: false,
-                    };
-                    prepare_block(font, theme, &mut styles, objects, nb, &set, column)
-                })
-                .collect()
-        })
-        .collect();
-    // One hanging indent for the apparatus as well, where the numbers `9` and `10` sit
-    // in one column of notes.
-    let note_hang = note_units
-        .iter()
-        .map(|u| u.first().map_or(0.0, |p| p.hang))
-        .fold(0.0f32, Pt::max);
+    let sidenote_geo = if layout.mode == ReadingMode::Scroll && layout.sidenotes && !doc.footnotes.is_empty() {
+        sidenote_column(client_pt, left, column, theme.base)
+    } else {
+        None
+    };
+    let mut first_cite_y: Vec<Option<Pt>> = vec![None; doc.footnotes.len()];
 
     // A reader can walk through many documents without the window ever going away, and
     // the itemization cache is the one thing in the engine that grows with the reading.
@@ -16204,18 +17339,13 @@ pub fn build_in_chunks(
 
     // Window geometry rather than document geometry, so it is the same for every window
     // and is asked once.
+    let (table_left, table_width) = layout.table_bounds(client_w, column, left, theme.base, k);
     let wide_limit = {
-        let gutter = client_pt - reading_right(client_w) / k;
-        let available = (client_pt - (margin * 0.5).max(2.0 * gutter)).max(column);
+        let gutter = table_width - reading_right(table_width * k) / k;
+        let available = (table_width - (margin * 0.5).max(2.0 * gutter)).max(column);
         column + (available - column) * theme.wide_table_factor.clamp(0.0, 1.0)
     };
 
-    // A table is installed before anything is typeset against one, and a document whose
-    // blocks are all in a window that has not come round yet -- a file that is nothing
-    // but a footnote definition has none at all -- would otherwise be set against
-    // whatever the last layout left behind, or against nothing. Each window installs
-    // the whole table again as it grows; this one is here so that a table always
-    // exists, not so that the first window has one.
     font.begin_layout(
         styles
             .iter()
@@ -16314,7 +17444,8 @@ pub fn build_in_chunks(
         let ctx = Ctx {
             theme,
             styles: &styles,
-            client_pt,
+            table_left,
+            table_width,
             math: &*objects.math,
             diagrams: &*objects.diagrams,
             notes: &notes,
@@ -16395,6 +17526,7 @@ pub fn build_in_chunks(
             // width back themselves, at the width the marker actually has.
             let block_start = y;
             let op_start = ops.len();
+            let hot_start = hots.len();
             y = layout_block(
                 font,
                 &ctx,
@@ -16419,6 +17551,15 @@ pub fn build_in_chunks(
                 &mut Out { ops: &mut ops, hots: &mut hots, sel: &mut sel, hyphens: &mut breaks, wide: &mut wide, table_headers: &mut table_headers, table_spans: &mut table_spans, note_spans: &mut note_spans, math_texts: &mut math_texts, cells: &mut cells, capsules_drawn: &mut capsules_drawn },
                 y,
             );
+            if sidenote_geo.is_some() {
+                for hot in &hots[hot_start..] {
+                    if let HotKind::Cite(n) = hot.kind {
+                        if let Some(slot) = first_cite_y.get_mut(n) {
+                            slot.get_or_insert(hot.y / k);
+                        }
+                    }
+                }
+            }
             if b.quote_depth > 0 && y > block_start {
                 let step = theme.quote_indent_em * theme.base;
                 let gap = theme.quote_bar_gap_em * theme.base;
@@ -16436,77 +17577,210 @@ pub fn build_in_chunks(
         emit!(end - start);
     }
 
-    // The apparatus, after the last block: a rule across the measure, then each note
-    // under its number. Everything below goes through the same `layout_block` the
-    // prose uses, so a note with two paragraphs wraps and justifies exactly as they
-    // would on the page -- the only things it changes are the size and the leading the
-    // caller hands in.
-    //
-    // Its own `ctx`, because the one above is scoped to the window it was built for and
-    // this borrows the style table and the formula store as they now stand, whole.
-    let ctx = Ctx {
-        theme,
-        styles: &styles,
-        client_pt,
-        math: &*objects.math,
-        diagrams: &*objects.diagrams,
-        notes: &notes,
-        anchors: &anchors,
-        base: objects.base_dir,
-        k,
-        wide_limit,
-    };
-    let mut apparatus = doc.footnotes.iter().zip(note_units).peekable();
-    if apparatus.peek().is_some() {
-        y += theme.note_space(true);
-        ops.push(Op::Line {
-            x0: left * k,
-            y0: y * k,
-            x1: (left + column) * k,
-            y1: y * k,
-            thickness: theme.base * 0.05 * k,
-            color: ColorRole::Muted,
-        });
-        for (n, (note, units)) in apparatus.enumerate() {
-            // The first note sits below the rule; after that one note is separated
-            // from the last by less than two paragraphs of prose are.
-            y += if n == 0 { theme.base * 0.5 } else { theme.note_space(false) };
-            let note_start = y;
-            // Where a citation of this note has to land: the top of its first line,
-            // which is what `activate` brings into view.
-            note_tops.push(y);
-            for (i, (nb, p)) in note.blocks.iter().zip(units).enumerate() {
-                if i > 0 {
-                    y += theme.note_space(false);
+    let mut margin = MarginLayout::default();
+    let mut side_cursor: Pt = 0.0;
+    if !doc.footnotes.is_empty() {
+        note_tops.resize(doc.footnotes.len(), y);
+        let note_units: Vec<Vec<Prepared>> = doc
+            .footnotes
+            .iter()
+            .enumerate()
+            .map(|(idx, note)| {
+                let target_col = match (sidenote_geo, first_cite_y.get(idx).copied().flatten()) {
+                    (Some((_, side_col)), Some(_)) => side_col,
+                    _ => column,
+                };
+                note.blocks
+                    .iter()
+                    .enumerate()
+                    .map(|(i, nb)| {
+                        let set = Setting {
+                            marker: if i == 0 { format!("{}. ", note.number) } else { String::new() },
+                            size: Some(theme.note_body_size(nb.kind)),
+                            list: false,
+                        };
+                        prepare_block(font, theme, &mut styles, objects, nb, &set, target_col)
+                    })
+                    .collect()
+            })
+            .collect();
+        font.begin_layout(
+            styles
+                .iter()
+                .map(|s| RunStyle { face: s.face.clone(), size: s.size, tracking: s.tracking, object: s.object })
+                .collect(),
+        );
+        let ctx = Ctx {
+            theme,
+            styles: &styles,
+            table_left,
+            table_width,
+            math: &*objects.math,
+            diagrams: &*objects.diagrams,
+            notes: &notes,
+            anchors: &anchors,
+            base: objects.base_dir,
+            k,
+            wide_limit,
+        };
+        let mut is_sidenote = vec![false; doc.footnotes.len()];
+        if let Some((side_left, side_col)) = sidenote_geo {
+            let mut cited: Vec<(Pt, usize)> = first_cite_y
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, cy)| cy.map(|cy| (cy, idx)))
+                .collect();
+            cited.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            let side_hang = cited
+                .iter()
+                .map(|&(_, idx)| note_units[idx].first().map_or(0.0, |p| p.hang))
+                .fold(0.0f32, Pt::max);
+            for (cite_y, idx) in cited {
+                is_sidenote[idx] = true;
+                let note = &doc.footnotes[idx];
+                let units = &note_units[idx];
+                let note_y = cite_y.max(side_cursor);
+                note_tops[idx] = note_y;
+                let mut sy = note_y;
+                let mut sn_ops = Vec::new();
+                let mut sn_hots = Vec::new();
+                let mut sn_sel = Vec::new();
+                let mut sn_wide = Vec::new();
+                let mut sn_headers = Vec::new();
+                let mut sn_spans = Vec::new();
+                let mut sn_note_spans = Vec::new();
+                let mut sn_math = Vec::new();
+                let mut sn_cells = Vec::new();
+                let mut sn_caps = 0usize;
+                for (i, (nb, p)) in note.blocks.iter().zip(units).enumerate() {
+                    if i > 0 {
+                        sy += theme.note_space(false);
+                    }
+                    let (hyphens, hyphen_width) =
+                        hyphenation_for(p, &styles, hyphenator, font, nb.kind == BlockKind::Code);
+                    let size = theme.note_body_size(nb.kind);
+                    let inset = if i == 0 { 0.0 } else { side_hang.min((side_col - size).max(0.0)) };
+                    sy = layout_block(
+                        font,
+                        &ctx,
+                        &Blk {
+                            b: nb,
+                            quote_in_block: true,
+                            text: &p.text,
+                            spans: &p.spans,
+                            base: p.base,
+                            left: side_left + inset,
+                            column: side_col - inset,
+                            table: p.table.as_ref(),
+                            diagram: p.diagram,
+                            hyphenation: Hyphenation { points: &hyphens, width: hyphen_width },
+                            size,
+                            leading: theme.note_leading(),
+                            hang: if i == 0 { side_hang } else { 0.0 },
+                            actions: &p.actions,
+                        },
+                        &mut Out {
+                            ops: &mut sn_ops,
+                            hots: &mut sn_hots,
+                            sel: &mut sn_sel,
+                            hyphens: &mut breaks,
+                            wide: &mut sn_wide,
+                            table_headers: &mut sn_headers,
+                            table_spans: &mut sn_spans,
+                            note_spans: &mut sn_note_spans,
+                            math_texts: &mut sn_math,
+                            cells: &mut sn_cells,
+                            capsules_drawn: &mut sn_caps,
+                        },
+                        sy,
+                    );
                 }
-                let (hyphens, hyphen_width) =
-                    hyphenation_for(&p, &styles, hyphenator, font, nb.kind == BlockKind::Code);
-                let size = theme.note_body_size(nb.kind);
-                let inset = if i == 0 { 0.0 } else { note_hang.min((column - size).max(0.0)) };
-                y = layout_block(
-                    font,
-                    &ctx,
-                    &Blk {
-                        b: nb,
-                        quote_in_block: true,
-                        text: &p.text,
-                        spans: &p.spans,
-                        base: p.base,
-                        left: left + inset,
-                        column: column - inset,
-                        table: p.table.as_ref(),
-                        diagram: p.diagram,
-                        hyphenation: Hyphenation { points: &hyphens, width: hyphen_width },
-                        size,
-                        leading: theme.note_leading(),
-                        hang: if i == 0 { note_hang } else { 0.0 },
-                        actions: &p.actions,
-                    },
-                    &mut Out { ops: &mut ops, hots: &mut hots, sel: &mut sel, hyphens: &mut breaks, wide: &mut wide, table_headers: &mut table_headers, table_spans: &mut table_spans, note_spans: &mut note_spans, math_texts: &mut math_texts, cells: &mut cells, capsules_drawn: &mut capsules_drawn },
-                    y,
-                );
+                let bar_x = (side_left - theme.base * 0.65) * k;
+                sn_ops.insert(0, Op::Line {
+                    x0: bar_x,
+                    y0: note_y * k,
+                    x1: bar_x,
+                    y1: sy.max(note_y + theme.note_size()) * k,
+                    thickness: (theme.base * 0.08 * k).max(1.0),
+                    color: ColorRole::TableRule,
+                });
+                let first_line = margin.lines.len();
+                let first_link = margin.links.len();
+                sn_sel.sort_by(|a, b| a.y.total_cmp(&b.y));
+                if let Some(first) = sn_sel.first_mut() {
+                    first.join = Join::Blank;
+                }
+                margin.lines.append(&mut sn_sel);
+                margin.links.extend(sn_hots.into_iter().filter(|h| !matches!(h.kind, HotKind::Wide(_))));
+                margin.notes.push(Sidenote {
+                    note: idx,
+                    y: note_y,
+                    height: (sy - note_y).max(0.0),
+                    left: side_left,
+                    width: side_col,
+                    ops: sn_ops,
+                    lines: first_line..margin.lines.len(),
+                    links: first_link..margin.links.len(),
+                });
+                side_cursor = sy + theme.note_space(false);
             }
-            note_spans.push(NoteSpan { number: note.number.to_string(), y: note_start, height: y - note_start });
+        }
+        let bottom_indices: Vec<usize> = (0..doc.footnotes.len())
+            .filter(|&idx| !is_sidenote[idx])
+            .collect();
+        if !bottom_indices.is_empty() {
+            let note_hang = bottom_indices
+                .iter()
+                .map(|&idx| note_units[idx].first().map_or(0.0, |p| p.hang))
+                .fold(0.0f32, Pt::max);
+            y += theme.note_space(true);
+            ops.push(Op::Line {
+                x0: left * k,
+                y0: y * k,
+                x1: (left + column) * k,
+                y1: y * k,
+                thickness: theme.base * 0.05 * k,
+                color: ColorRole::Muted,
+            });
+            for (n, idx) in bottom_indices.into_iter().enumerate() {
+                let note = &doc.footnotes[idx];
+                let units = &note_units[idx];
+                y += if n == 0 { theme.base * 0.5 } else { theme.note_space(false) };
+                let note_start = y;
+                note_tops[idx] = y;
+                for (i, (nb, p)) in note.blocks.iter().zip(units).enumerate() {
+                    if i > 0 {
+                        y += theme.note_space(false);
+                    }
+                    let (hyphens, hyphen_width) =
+                        hyphenation_for(p, &styles, hyphenator, font, nb.kind == BlockKind::Code);
+                    let size = theme.note_body_size(nb.kind);
+                    let inset = if i == 0 { 0.0 } else { note_hang.min((column - size).max(0.0)) };
+                    y = layout_block(
+                        font,
+                        &ctx,
+                        &Blk {
+                            b: nb,
+                            quote_in_block: true,
+                            text: &p.text,
+                            spans: &p.spans,
+                            base: p.base,
+                            left: left + inset,
+                            column: column - inset,
+                            table: p.table.as_ref(),
+                            diagram: p.diagram,
+                            hyphenation: Hyphenation { points: &hyphens, width: hyphen_width },
+                            size,
+                            leading: theme.note_leading(),
+                            hang: if i == 0 { note_hang } else { 0.0 },
+                            actions: &p.actions,
+                        },
+                        &mut Out { ops: &mut ops, hots: &mut hots, sel: &mut sel, hyphens: &mut breaks, wide: &mut wide, table_headers: &mut table_headers, table_spans: &mut table_spans, note_spans: &mut note_spans, math_texts: &mut math_texts, cells: &mut cells, capsules_drawn: &mut capsules_drawn },
+                        y,
+                    );
+                }
+                note_spans.push(NoteSpan { number: note.number.to_string(), y: note_start, height: y - note_start });
+            }
         }
     }
 
@@ -16522,12 +17796,13 @@ pub fn build_in_chunks(
     // assembles a page reads them; carrying copies here would mean taking from
     // buffers the batches already drained.
     sink.finish(LayoutFinals {
-        height: y + theme.base * 2.0,
+        height: y.max(side_cursor) + theme.base * 2.0,
         column,
         left,
         note_tops,
         anchor_tops,
         hyphens: breaks,
+        margin,
     });
 }
 
@@ -16614,7 +17889,7 @@ mod tests {
                     0, 0, 1800, 900, None, None, None, None).expect("test window");
                 view.attach(hwnd);
             }
-            view.doc = Arc::new(Document::parse(source));
+            view.set_doc(Document::parse(source));
             view.started = true;
             view.relayout();
             Self(view)
@@ -16910,7 +18185,7 @@ mod tests {
         let cancel = job.cancel.clone();
         sender.send(LayoutMessage::Finished { epoch: job.epoch, finals: LayoutFinals {
             height: 12345.0, column: 100.0, left: 20.0,
-            note_tops: Vec::new(), anchor_tops: Vec::new(), hyphens: HyphenCount::default(),
+            note_tops: Vec::new(), anchor_tops: Vec::new(), hyphens: HyphenCount::default(), margin: MarginLayout::default(),
         } }).unwrap();
         window.0.pending_anchor = Some(10);
         let height = window.0.content_h;
@@ -17005,7 +18280,7 @@ mod tests {
         window.0.relayout();
         let view = &mut window.0;
         let region = view.wide_regions.iter().find(|r| r.kind == WideKind::Table).unwrap().clone();
-        let (top, bottom) = view.wide_view_band();
+        let (top, bottom) = view.wide_view_band(region.y);
         let button = view.wide_control_rect(&region, top, bottom).unwrap();
         let (x, y) = view.client_point((button.left + button.right) * 0.5, button.top + 2.0).unwrap();
         let hit = view.hot_at(x, y).unwrap();
@@ -17093,7 +18368,7 @@ mod tests {
         let view = &mut window.0;
         let region = view.wide_regions.iter().find(|r| r.kind == WideKind::Diagram).unwrap();
         assert!(region.content_w > region.w);
-        let (top, bottom) = view.wide_view_band();
+        let (top, bottom) = view.wide_view_band(region.y);
         let button = view.wide_control_rect(region, top, bottom).unwrap();
         let pointer = view.client_point((button.left + button.right) * 0.5, button.top + 1.0).unwrap();
         let hot = view.hot_at(pointer.0, pointer.1).unwrap();
@@ -17800,6 +19075,7 @@ mod tests {
             math_texts: Vec::new(),
             cells: Vec::new(),
             capsules_drawn: 0,
+            sidenotes: Vec::new(),
         };
         let starts = pdf_page_starts(&page, 800.0);
         assert_eq!(starts, vec![0.0, 780.0]);
@@ -17852,6 +19128,7 @@ mod tests {
             math_texts: Vec::new(),
             cells: Vec::new(),
             capsules_drawn: 0,
+            sidenotes: Vec::new(),
         };
         let starts = pdf_page_starts(&page, 800.0);
         for line in &page.sel {
@@ -17895,6 +19172,7 @@ mod tests {
             math_texts: Vec::new(),
             cells: Vec::new(),
             capsules_drawn: 0,
+            sidenotes: Vec::new(),
         };
         assert_eq!(
             reader_page_starts(&page.sel, &page.ops, &page.anchor_tops, page.height, 400.0, 2.0),
@@ -18448,20 +19726,22 @@ mod tests {
         stack.page = 0;
         stack.page_count = 2;
         let rows = all_rows(&stack);
-        assert!(rows.iter().any(|(cmd, _, checked)| *cmd == Command::PageMode(false) && !checked));
-        assert!(rows.iter().any(|(cmd, _, checked)| *cmd == Command::PageMode(true) && *checked));
+        assert!(rows.iter().any(|(cmd, _, checked)| *cmd == Command::PageMode(ReadingMode::Scroll) && !checked));
+        assert!(rows.iter().any(|(cmd, _, checked)| *cmd == Command::PageMode(ReadingMode::Stack) && *checked));
+        assert!(rows.iter().any(|(cmd, _, checked)| *cmd == Command::PageMode(ReadingMode::Spread) && !checked));
         assert!(rows.iter().any(|(cmd, enabled, _)| *cmd == Command::PreviousPage && !enabled));
         assert!(rows.iter().any(|(cmd, enabled, _)| *cmd == Command::NextPage && *enabled));
     }
 
-    /// The two `Ctrl` chords, and the three ways a press is not one of them.
+    /// The `Ctrl` chords, and the three ways a press is not one of them.
     #[test]
     fn a_bare_ctrl_and_a_digit_is_the_command_that_digit_names() {
         assert_eq!(plain_chord(true, false, false, 0x33), Some(Command::SourceView));
         assert_eq!(plain_chord(true, false, false, 0x34), Some(Command::TogglePageMode));
-        // A digit with no `Ctrl` is a digit, and a key outside the two is nobody's.
+        assert_eq!(plain_chord(true, false, false, 0x35), Some(Command::ToggleSpreadMode));
+        // A digit with no `Ctrl` is a digit, and a key outside the three is nobody's.
         assert_eq!(plain_chord(false, false, false, 0x34), None);
-        assert_eq!(plain_chord(true, false, false, 0x35), None);
+        assert_eq!(plain_chord(true, false, false, 0x36), None);
         // `AltGr` composes a character on a German or Nordic layout and arrives as
         // `Ctrl` plus `Alt` and nothing else, so `AltGr`+`4` is a reader typing, not a
         // reader asking for the page stack.
@@ -18757,7 +20037,8 @@ mod tests {
         let ctx = Ctx {
             theme: &theme,
             styles: &styles,
-            client_pt: 525.0,
+            table_left: 0.0,
+            table_width: 525.0,
             math: &math,
             diagrams: &diagrams,
             notes: &empty,
@@ -18806,7 +20087,8 @@ mod tests {
         let ctx = Ctx {
             theme: &theme,
             styles: &styles,
-            client_pt: 525.0,
+            table_left: 0.0,
+            table_width: 525.0,
             math: &math,
             diagrams: &diagrams,
             notes: &empty,
@@ -19429,7 +20711,7 @@ mod tests {
                 .map(|(_, _, _)| cmd.clone())
                 .is_some()
         };
-        assert!(labelled(Command::PageMode(true)), "the page-stack row is there");
+        assert!(labelled(Command::PageMode(ReadingMode::Stack)), "the page-stack row is there");
         // And the page names the key on both of its rows.
         let page = crate::shortcuts::page(Language::EnUs);
         let key_rows: Vec<&str> = page.lines().filter(|line| line.contains("`Ctrl+4`")).collect();
@@ -19457,13 +20739,14 @@ mod tests {
     fn the_measure_ladder_stops_at_its_ends() {
         assert_eq!(step_measure(Measure::DESIGN, -1), 0);
         assert_eq!(step_measure(Measure::DESIGN, 1), 2);
-        assert_eq!(step_measure(Measure::DESIGN, 1).min(Measure::ALL.len() - 1), 2);
+        assert_eq!(step_measure(2, 1), 3);
+        assert_eq!(step_measure(2, 1).min(Measure::ALL.len() - 1), 3);
         // Pressed past either end, the key does nothing rather than wrapping: a reader
         // who has gone as wide as the page gets should not find it suddenly narrow.
         assert_eq!(step_measure(0, -1), 0);
         assert_eq!(step_measure(0, -9), 0);
-        assert_eq!(step_measure(2, 1), 2);
-        assert_eq!(step_measure(2, 9), 2);
+        assert_eq!(step_measure(3, 1), 3);
+        assert_eq!(step_measure(3, 9), 3);
         assert_eq!(step_measure(1, 0), 1);
     }
 
@@ -20870,6 +22153,7 @@ mod tests {
             page_w: 700.0,
             dpi: DPI,
             hyphenate: false,
+            layout: ReaderLayout::default(),
         };
         let resolved = ImageStore::resolve(request.base.as_deref(), "fig.png");
         assert!(
@@ -21042,6 +22326,300 @@ mod tests {
             "the overflow control is not a step clear of the last pill",
         );
         assert_eq!(left + width, band_of(client_w).1, "the overflow control is not at the end of the band");
+    }
+
+    #[test]
+    fn sidenote_column_activates_only_with_generous_right_margin() {
+        let base = Theme::DESIGN_BASE;
+        assert!(sidenote_column(2560.0, 960.0, 640.0, base).is_some());
+        let (left, col) = sidenote_column(2560.0, 960.0, 640.0, base).unwrap();
+        assert!(left > 960.0 + 640.0);
+        assert!(col >= 135.0);
+        assert_eq!(sidenote_column(900.0, 130.0, 640.0, base), None);
+    }
+
+    #[test]
+    fn sidenotes_align_near_citations_and_uncited_or_narrow_fall_back_to_bottom() {
+        let mut font = FontEngine::new().expect("DirectWrite");
+        assert!(font.probe());
+        let theme = Theme::default();
+        let store = ImageStore::new().ok();
+        let mut math = crate::math::MathStore::new();
+        let mut diagrams = DiagramStore::new();
+        let mut objects = Objects::new(store.as_ref(), None, &mut math, &mut diagrams);
+        let source = "\
+First paragraph citing a note.[^1]\n\n\
+Second paragraph also citing a note.[^2]\n\n\
+[^1]: First margin sidenote explanation with a link to [Spec](https://example.org).\n\
+[^2]: Second margin sidenote explanation stacked cleanly below the first.\n\
+[^3]: Uncited footnote stays at the bottom apparatus.\n";
+        let doc = Document::parse(source);
+
+        let wide = build_ops_with(&mut font, &theme, &doc, 2560.0, 96.0, &mut objects, None, ReaderLayout { sidenotes: true, ..Default::default() });
+        assert_eq!(wide.sidenotes.len(), 2, "cited notes must become margin sidenotes");
+        let k = scale_of(96.0);
+        assert!(
+            wide.sel[..wide.sidenotes[0].lines.start].iter().all(|l| l.xs.first().copied().unwrap_or(0.0) < (wide.left + wide.column) * k + 1.0),
+            "sidenotes must not pollute body selection lines"
+        );
+        assert!(wide.sidenotes[1].y >= wide.sidenotes[0].y + wide.sidenotes[0].height);
+        let cite0_y = wide.hotspots.iter()
+            .find(|h| matches!(h.kind, HotKind::Cite(0)))
+            .map(|h| h.y / k)
+            .expect("first cite hotspot");
+        assert!(wide.sidenotes[0].y + 0.5 >= cite0_y);
+        assert!(wide.note_tops.len() == 3 && wide.note_tops[2] > wide.note_tops[1], "uncited footnote stays at bottom apparatus");
+
+        let narrow = build_ops_with(&mut font, &theme, &doc, 900.0, 96.0, &mut objects, None, ReaderLayout { sidenotes: true, ..Default::default() });
+        assert!(narrow.sidenotes.is_empty(), "narrow viewports must fall back to bottom footnotes");
+        assert_eq!(narrow.note_tops.len(), 3);
+    }
+
+    #[test]
+    fn margin_notes_support_find_drag_copy_and_document_links() {
+        let source = "# Body\n\nA citation.[^1]\n\n[^1]: uniquephrase [heading](#body) [file](README.md)";
+        let mut window = ResizeView::new(source);
+        window.resize(2560, 800);
+        let view = &mut window.0;
+        view.path = Some(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../reader.md"));
+        view.sidenotes_enabled = true;
+        view.relayout();
+        view.path = None;
+
+        view.apply_find("uniquephrase", true);
+        let marks = &view.find.as_ref().unwrap().marks;
+        assert_eq!(marks.len(), 1);
+        let hit = marks[0];
+        assert!(view.sidenotes[0].lines.contains(&hit.from.line));
+        let line = &view.sel_index[hit.from.line];
+        let y = line.y + line.h * 0.5;
+        let (x0, y0) = view.client_point(line.xs[hit.from.ch], y).unwrap();
+        let (x1, y1) = view.client_point(line.xs[hit.to.ch], y).unwrap();
+        view.press_caret = Some(view.caret_under(x0, y0));
+        view.drag_to(x1, y1);
+        assert_eq!(selection_text(&view.sel_index, view.selection.unwrap()), "uniquephrase");
+        view.press_caret = None;
+
+        let links = view.sidenotes[0].links.clone();
+        assert!(view.hotspots[links.clone()].iter().any(|h| matches!(h.kind, HotKind::Heading(0))));
+        assert!(view.hotspots[links.clone()].iter().any(|h|
+            matches!(&h.kind, HotKind::Document(doc) if doc.path.ends_with("README.md"))));
+        for link in links {
+            let hot = &view.hotspots[link];
+            let (x, y) = view.client_point(hot.x + hot.w * 0.5, hot.y + hot.h * 0.5).unwrap();
+            assert_eq!(view.hot_at(x, y), Some(link));
+        }
+    }
+
+    #[test]
+    fn a_worker_reindexes_an_open_search_when_margin_notes_arrive() {
+        let mut window = ResizeView::new("Body.[^1]\n\n[^1]: searchable margin text");
+        window.resize(2560, 800);
+        let view = &mut window.0;
+        view.sidenotes_enabled = true;
+        view.apply_find("searchable", false);
+        view.begin_layout_job(view.client_w - view.content_dx());
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        while view.layout_job.is_some() {
+            assert!(Instant::now() < deadline, "worker failed to deliver the final layout");
+            view.layout_messages();
+            std::thread::yield_now();
+        }
+        let marks = &view.find.as_ref().unwrap().marks;
+        assert_eq!(marks.len(), 1);
+        assert!(view.sidenotes[0].lines.contains(&marks[0].from.line));
+        assert_eq!(selection_text(&view.sel_index, marks[0]), "searchable");
+    }
+
+    #[test]
+    fn page_down_reaches_the_last_line_of_a_long_margin_note() {
+        let source = format!("Short body.[^1]\n\n[^1]: {}lastword", "A long explanation. ".repeat(200));
+        let mut window = ResizeView::new(&source);
+        window.resize(2560, 450);
+        let view = &mut window.0;
+        view.sidenotes_enabled = true;
+        view.relayout();
+        let last_line = &view.sel_index[view.sidenotes[0].lines.end - 1];
+        let last_bottom = last_line.y + last_line.h;
+        assert!(view.page_count() > 2);
+        for _ in 1..view.page_count() {
+            let previous = view.scroll;
+            view.page_command(1, view.hwnd);
+            assert!(view.scroll > previous);
+        }
+        assert!(last_bottom <= view.scroll * scale_of(view.dpi) + view.content_bottom() - top_bar_height(view.dpi));
+        let end = view.scroll;
+        view.page_command(1, view.hwnd);
+        assert_eq!(view.scroll, end);
+        view.page_command(-1, view.hwnd);
+        assert!(view.scroll < end);
+    }
+
+    #[test]
+    fn changing_margin_notes_on_another_tab_invalidates_the_saved_layout() {
+        let mut window = ResizeView::new("# Original\n\nSee note.[^1]\n\n[^1]: margin text");
+        window.resize(2560, 800);
+        let view = &mut window.0;
+        view.sidenotes_enabled = true;
+        view.relayout();
+        assert_eq!(view.sidenotes.len(), 1);
+        let original = view.workspace.tabs.active().id;
+        let (other, _) = view.workspace.open_shortcuts_page();
+        assert!(view.enter_active_tab(original, view.hwnd));
+        assert!(view.doc.footnotes.is_empty());
+        let version = view.sel_version;
+        view.set_sidenotes(false);
+        assert_eq!(view.sel_version, version);
+        assert!(view.workspace.activate(original));
+        assert!(view.enter_active_tab(other, view.hwnd));
+        assert!(view.sidenotes.is_empty());
+        assert_eq!(view.outline.headings[0].label, "Original");
+        view.apply_find("margin text", false);
+        assert_eq!(view.find.as_ref().unwrap().marks.len(), 1);
+    }
+
+    #[test]
+    fn paged_tables_use_the_width_of_the_leaf_and_pan_to_the_last_cell() {
+        let columns = ["`extendedShapeCoverageOffset`"; 8].join(" | ");
+        let source = format!("| {columns} |\n| {} |\n| {} | last |", ["---"; 8].join(" | "),
+            ["`extendedShapeCoverageOffset`"; 7].join(" | "));
+        let mut window = ResizeView::new(&source);
+        window.resize(3200, 900);
+        let view = &mut window.0;
+        assert!(view.wide_regions.iter().all(|r| r.kind != WideKind::Table));
+        for mode in [ReadingMode::Stack, ReadingMode::Spread] {
+            view.set_reading_mode(mode, view.hwnd);
+            let region = view.wide_regions.iter().find(|r| r.kind == WideKind::Table).unwrap().clone();
+            let (top, bottom) = view.wide_view_band(region.y);
+            let button = view.wide_control_rect(&region, top, bottom).unwrap();
+            let (x, y) = view.client_point(button.left + 1.0, button.top + 1.0).unwrap();
+            let action = view.hot_at(x, y).unwrap();
+            while view.wide_offset < region.content_w - region.w {
+                let previous = view.wide_offset;
+                view.activate(action, view.hwnd);
+                assert!(view.wide_offset > previous);
+            }
+            let last = view.cells.last().unwrap();
+            let y = last.y + last.h * 0.5;
+            let x = last.x + last.w * 0.5;
+            let (cx, cy) = view.client_point(x + view.shift_at(x, y), y).unwrap();
+            assert_eq!(view.cell_under(cx, cy), Some((0, 1, 7)));
+        }
+    }
+
+    #[test]
+    fn dragging_a_two_page_window_keeps_text_at_the_leaf_inset() {
+        let mut window = ResizeView::new(&chinese_pages());
+        window.resize(2400, 900);
+        window.0.set_reading_mode(ReadingMode::Spread, window.0.hwnd);
+        window.0.size_move_active = true;
+        window.resize(2800, 900);
+        let view = &window.0;
+        let layout = view.spread_layout();
+        assert!(layout.right_card.is_some());
+        assert!(view.resize_page_shift() > 0.0);
+        let x = view.page_left * scale_of(view.dpi);
+        for (i, leaf) in [layout.left_card, layout.right_card.unwrap()].into_iter().enumerate() {
+            let y = view.page_start(i).unwrap() * scale_of(view.dpi) + 8.0;
+            let (cx, cy) = view.client_point(x, y).unwrap();
+            assert!((cx - leaf.left - layout.leaf_pad_x).abs() < 0.1);
+            assert!((view.page_point(cx, cy).unwrap().0 - x).abs() < 0.1);
+        }
+    }
+
+    #[test]
+    fn margin_outline_geometry_and_active_heading_track_scroll() {
+        let wide = margin_outline_rect_for(0.0, 900.0, TOPBAR_H, 1400.0, 1.0, 6, true, false, ReadingMode::Scroll);
+        assert!(wide.is_some());
+        let r = wide.unwrap();
+        assert!(r.right < 900.0 && r.left >= 0.0);
+
+        assert!(margin_outline_rect_for(0.0, 900.0, TOPBAR_H, 1400.0, 1.0, 6, true, false, ReadingMode::Stack).is_some());
+        assert_eq!(margin_outline_rect_for(0.0, 180.0, TOPBAR_H, 1400.0, 1.0, 6, true, false, ReadingMode::Scroll), None);
+        assert_eq!(margin_outline_rect_for(0.0, 900.0, TOPBAR_H, 1400.0, 1.0, 6, true, true, ReadingMode::Scroll), None);
+        assert_eq!(margin_outline_rect_for(0.0, 900.0, TOPBAR_H, 1400.0, 1.0, 6, true, false, ReadingMode::Spread), None);
+        assert_eq!(margin_outline_rect_for(0.0, 900.0, TOPBAR_H, 1400.0, 1.0, 1, true, false, ReadingMode::Scroll), None);
+
+        assert_eq!(active_heading_index(&[100.0, 400.0, 800.0], 0.0, 40.0), 0);
+        assert_eq!(active_heading_index(&[100.0, 400.0, 800.0], 420.0, 40.0), 1);
+        assert_eq!(active_heading_index(&[100.0, 400.0, 800.0], 900.0, 40.0), 2);
+    }
+
+    #[test]
+    fn scroll_paper_framing_and_desk_color_behave_across_widths_and_themes() {
+        let wide = scroll_paper_rect_for(0.0, 2560.0, 960.0, 1900.0, TOPBAR_H, 1400.0, 21.0, true, true).unwrap();
+        assert!(wide.left < 960.0 && wide.right > 1900.0);
+        assert_eq!(scroll_paper_rect_for(0.0, 1000.0, 40.0, 960.0, TOPBAR_H, 1400.0, 21.0, false, true), None);
+        assert_eq!(scroll_paper_rect_for(0.0, 2560.0, 960.0, 1900.0, TOPBAR_H, 1400.0, 21.0, true, false), None);
+
+        let light = Palette::of(false);
+        let dark = Palette::of(true);
+        assert_eq!(desk_color(&light), light.code_bg);
+        assert_ne!(desk_color(&dark), dark.bg);
+    }
+
+    #[test]
+    fn bounded_stack_and_two_page_spread_geometry_and_zero_overlap_pagination() {
+        let stack = page_stack_layout_for_paper(2560.0, 1400.0, 0.0, TOPBAR_H, Some(760.0));
+        assert!((stack.width - 760.0).abs() < 0.01);
+        assert!((stack.left - (2560.0 - 760.0) * 0.5).abs() < 0.01);
+
+        let dual = spread_layout_for(2560.0, 1400.0, 0.0, TOPBAR_H, 760.0, 21.0);
+        let right = dual.right_card.expect("wide viewport uses dual spread");
+        assert_eq!(dual.left_card.right, right.left, "spread leaves share spine without overlap");
+
+        let single = spread_layout_for(900.0, 900.0, 0.0, TOPBAR_H, 760.0, 21.0);
+        assert!(single.right_card.is_none(), "narrow viewport falls back to single leaf");
+
+        let bands: Vec<(Pt, Pt)> = (0..30).map(|i| (i as f32 * 24.0, (i + 1) as f32 * 24.0)).collect();
+        let stops = reader_pages_with_overlap(&bands, &[], &[], 720.0, 120.0, 1.0, 0);
+        assert!(stops.len() >= 5);
+        for pair in stops.windows(2) {
+            assert!(pair[1].top >= pair[0].top + 120.0 - 0.01, "spread pages must have zero line overlap");
+        }
+    }
+
+    #[test]
+    fn spread_menu_and_two_leaf_coordinates_work_across_both_leaves() {
+        let menu = MenuState {
+            reading_mode: ReadingMode::Spread,
+            page: 0,
+            page_step: 2,
+            page_count: 3,
+            offered: vec![true; TextFace::ALL.len()],
+            ..MenuState::default()
+        };
+        let next_enabled = all_rows(&menu).into_iter()
+            .find(|(cmd, _, _)| *cmd == Command::NextPage)
+            .map(|(_, enabled, _)| enabled)
+            .unwrap();
+        assert!(next_enabled);
+        let end_menu = MenuState { page: 2, ..menu };
+        let next_at_end = all_rows(&end_menu).into_iter()
+            .find(|(cmd, _, _)| *cmd == Command::NextPage)
+            .map(|(_, enabled, _)| enabled)
+            .unwrap();
+        assert!(!next_at_end);
+
+        let body = (1..=40).map(|i| format!("Paragraph {i} fills pages cleanly enough to span multiple spread leaves.")).collect::<Vec<_>>().join("\n\n");
+        let mut window = ResizeView::new(&body);
+        window.resize(2560, 1440);
+        window.0.reading_mode = ReadingMode::Spread;
+        window.0.relayout();
+        assert!(window.0.spread_two_up());
+        assert!(window.0.page_count() >= 2);
+
+        let left_y = window.0.page_start(0).unwrap() * scale_of(window.0.dpi) + 10.0;
+        let right_y = window.0.page_start(1).unwrap() * scale_of(window.0.dpi) + 10.0;
+        let x = (window.0.page_left + 10.0) * scale_of(window.0.dpi);
+        let (lx, ly) = window.0.client_point(x, left_y).expect("left spread leaf point");
+        let (rx, ry) = window.0.client_point(x, right_y).expect("right spread leaf point");
+        let spread = window.0.spread_layout();
+        let rc = spread.right_card.unwrap();
+        assert!(lx >= spread.left_card.left && lx <= spread.left_card.right);
+        assert!(rx >= rc.left && rx <= rc.right);
+        assert!((window.0.page_point(lx, ly).unwrap().1 - left_y).abs() < 1.0);
+        assert!((window.0.page_point(rx, ry).unwrap().1 - right_y).abs() < 1.0);
     }
 }
 #[cfg(test)]

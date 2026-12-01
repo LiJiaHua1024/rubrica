@@ -47,6 +47,10 @@ pub(crate) enum Shortcut {
     ZoomReset,
     ContinuousScroll,
     PageStack,
+    TwoPageSpread,
+    MarginOutline,
+    Sidenotes,
+    PaperFrame,
     PreviousPage,
     NextPage,
     EditPreset,
@@ -179,6 +183,10 @@ const TABLE: &[Line] = &[
     // beside has always said it.
     silent(Shortcut::ContinuousScroll, &["Ctrl+4"]),
     line(Shortcut::PageStack, &["Ctrl+4"]),
+    line(Shortcut::TwoPageSpread, &["Ctrl+5"]),
+    silent(Shortcut::MarginOutline, &[]),
+    silent(Shortcut::Sidenotes, &[]),
+    silent(Shortcut::PaperFrame, &[]),
     // `Space` turns the page on and `Shift` with it turns back, in either reading mode, and
     // a held key walks on through the document. The menu keeps to the key that names the row
     // it stands beside; the page names both, because a reader looking up "how do I go back a
@@ -297,6 +305,10 @@ fn label(lang: Language, action: Shortcut) -> String {
         Shortcut::ZoomReset => Key::MenuZoomReset,
         Shortcut::ContinuousScroll => Key::MenuContinuousScroll,
         Shortcut::PageStack => Key::MenuPageStack,
+        Shortcut::TwoPageSpread => Key::MenuTwoPageSpread,
+        Shortcut::MarginOutline => Key::MenuMarginOutline,
+        Shortcut::Sidenotes => Key::MenuSidenotes,
+        Shortcut::PaperFrame => Key::MenuPaperFrame,
         Shortcut::PreviousPage => Key::MenuPreviousPage,
         Shortcut::NextPage => Key::MenuNextPage,
         Shortcut::EditPreset => Key::MenuEditSavePreset,
@@ -377,7 +389,7 @@ fn label(lang: Language, action: Shortcut) -> String {
         }
         Shortcut::Measures => {
             let mut out = String::new();
-            for i in 0..3 {
+            for i in 0..crate::theme::Measure::ALL.len() {
                 if i > 0 {
                     out.push_str(" / ");
                 }

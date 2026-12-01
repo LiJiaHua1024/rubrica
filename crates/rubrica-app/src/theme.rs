@@ -293,10 +293,11 @@ impl Measure {
     /// [`Theme::measure`]. `28em` is about fifty Latin characters or twenty-eight
     /// ideographs, which is a book column; `46em` is a newspaper's, which some readers
     /// on a wide monitor want and which the design would never have chosen for itself.
-    pub const ALL: [Measure; 3] = [
+    pub const ALL: [Measure; 4] = [
         Measure { label: "Narrow", em: 28.0 },
         Measure { label: "Normal", em: 36.0 },
         Measure { label: "Wide", em: 46.0 },
+        Measure { label: "Extra wide", em: 58.0 },
     ];
 
     /// The rung a fresh theme starts on, and the one [`Theme::default`] takes its
@@ -903,6 +904,8 @@ mod tests {
         assert_eq!(t.measure, 0);
         t.set_measure(2);
         assert_eq!(t.max_measure_em, 46.0);
+        t.set_measure(3);
+        assert_eq!(t.max_measure_em, 58.0);
         // Every other metric is still the design's: a wider column is not a bigger page.
         assert_eq!(t.base, Theme::DESIGN_BASE);
         assert_eq!(
@@ -913,11 +916,11 @@ mod tests {
         // And the number stays an em, so zooming moves the width of the column in points
         // while the line carries the same count of characters.
         t.set_zoom(Zoom::DESIGN.up().up());
-        assert_eq!(t.max_measure_em, 46.0, "the measure is in em, not points");
+        assert_eq!(t.max_measure_em, 58.0, "the measure is in em, not points");
         assert!(t.base > Theme::DESIGN_BASE);
         // A rung above the top of the ladder asks for nothing.
         t.set_measure(Measure::ALL.len() + 1);
-        assert_eq!(t.measure, 2);
+        assert_eq!(t.measure, 3);
     }
 
     #[test]
