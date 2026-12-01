@@ -1856,6 +1856,7 @@ fn caret_tick_ms() -> u32 {
 pub(crate) struct TableHeaderFragment {
     pub y: Pt,
     pub height: Pt,
+    pub end: Pt,
     pub ops: Vec<Op>,
 }
 
@@ -2140,6 +2141,7 @@ pub struct View {
     /// Every grid cell the page drew, in the order it drew them: what a click in a table
     /// is answered from and what a copy of one is read back as. See [`crate::cells`].
     cells: Vec<crate::cells::CellBox>,
+    table_headers: Vec<TableHeaderFragment>,
     /// The cells a drag inside a grid has marked, if the reader is marking cells rather
     /// than characters. Set in place of the character selection, never beside it: the
     /// two would disagree about what is marked and about what a copy hands over.
@@ -2487,6 +2489,7 @@ struct TabPage {
     /// table. They are places in this wrapping like the lines beside them, so they
     /// travel with the page rather than staying with the window.
     cells: Vec<crate::cells::CellBox>,
+    table_headers: Vec<TableHeaderFragment>,
     hotspots: Vec<Hot>,
     note_tops: Vec<Pt>,
     anchor_tops: Vec<Pt>,
@@ -2532,6 +2535,7 @@ impl TabPage {
             page_place: None,
             sel_index: Vec::new(),
             cells: Vec::new(),
+            table_headers: Vec::new(),
             hotspots: Vec::new(),
             note_tops: Vec::new(),
             anchor_tops: Vec::new(),
@@ -4114,6 +4118,7 @@ fn new_view(
         anchor_tops: Vec::new(),
         sel_index: Vec::new(),
         cells: Vec::new(),
+        table_headers: Vec::new(),
         cell_rect: None,
         cell_anchor: None,
         selection: None,
@@ -5531,14 +5536,7 @@ impl View {
                     // A page turn in flight is aimed at a page start of the pagination this
                     // one replaces, so it goes with it.
                     self.page_transition = None;
-                    self.page_starts = reader_page_starts(
-                        &self.sel_index,
-                        &self.ops,
-                        &self.anchor_tops,
-                        self.content_h,
-                        self.stack_page_height(),
-                        scale_of(self.dpi),
-                    );
+                    self.repaginate_reader();
                     self.clamp_scroll();
                     let _ = InvalidateRect(Some(hwnd), None, false);
                     return LRESULT(0);
@@ -6649,7 +6647,8 @@ impl View {
             if self.page_transition.is_some() { return None; }
             let layout = self.page_stack_layout();
             let index = self.current_page_index();
-            if y < layout.top || y > layout.top + self.page_content_height(index) || x < layout.left || x > layout.left + layout.width {
+            let body_top = layout.top + self.page_header_height(index);
+            if y < body_top || y > body_top + self.page_content_height(index) || x < layout.left || x > layout.left + layout.width {
                 return None;
             }
             if y >= self.content_bottom() {
@@ -6660,7 +6659,7 @@ impl View {
             let page_w = (self.client_w - self.content_dx()).max(1.0);
             let tx = layout.left - (page_w - layout.width) * 0.5 + self.resize_page_shift();
             let start = self.page_start(index).unwrap_or(0.0);
-            Some((x - tx, y + start * scale_of(self.dpi) - layout.top))
+            Some((x - tx, y + start * scale_of(self.dpi) - body_top))
         } else {
             if y < TOPBAR_H || y >= self.content_bottom() || x < self.content_dx() { return None; }
             Some((x - self.content_dx() - self.resize_page_shift(), document_y(y, self.scroll, self.dpi)))
@@ -6679,9 +6678,11 @@ impl View {
             let layout = self.page_stack_layout();
             let page_w = (self.client_w - self.content_dx()).max(1.0);
             let tx = layout.left - (page_w - layout.width) * 0.5 + self.resize_page_shift();
-            let start = self.page_start(self.current_page_index()).unwrap_or(0.0);
-            let (cx, cy) = (x + tx, y - start * scale_of(self.dpi) + layout.top);
-            let inside = cx >= layout.left && cx <= layout.left + layout.width && cy >= layout.top;
+            let index = self.current_page_index();
+            let start = self.page_start(index).unwrap_or(0.0);
+            let body_top = layout.top + self.page_header_height(index);
+            let (cx, cy) = (x + tx, y - start * scale_of(self.dpi) + body_top);
+            let inside = cx >= layout.left && cx <= layout.left + layout.width && cy >= body_top;
             inside.then_some((cx, cy))
         } else {
             let cy = y - scroll_paint_offset(self.scroll, self.dpi);
@@ -8803,6 +8804,7 @@ impl View {
         self.ops_reach.clear();
         self.sel_index.clear();
         self.cells.clear();
+        self.table_headers.clear();
         self.cell_rect = None;
         self.cell_anchor = None;
         self.sel_version += 1;
@@ -8854,14 +8856,7 @@ impl View {
                 Err(std::sync::mpsc::TryRecvError::Empty) => break,
                 Err(_) => {
                     self.layout_job = None;
-                    self.page_starts = reader_page_starts(
-                        &self.sel_index,
-                        &self.ops,
-                        &self.anchor_tops,
-                        self.content_h,
-                        self.stack_page_height(),
-                        scale_of(self.dpi),
-                    );
+                    self.repaginate_reader();
                     self.take_pending_anchor();
                     break;
                 }
@@ -8904,6 +8899,7 @@ impl View {
                     // carried a table's lines and not its boxes would leave a grid whose
                     // columns answer clicks with the columns of the batch before it.
                     self.cells.extend(chunk.cells);
+                    self.table_headers.extend(chunk.table_headers);
                     self.hotspots.extend(chunk.hots);
                     self.wide_regions.extend(chunk.wide);
                     // The search is asked of the page that is *now* here, once per
@@ -8923,16 +8919,9 @@ impl View {
                 LayoutMessage::Finished { epoch, finals } if epoch == job.epoch => {
                     trace("content-complete");
                     self.content_h = finals.height;
-                    self.page_starts = reader_page_starts(
-                        &self.sel_index,
-                        &self.ops,
-                        &finals.anchor_tops,
-                        finals.height,
-                        self.stack_page_height(),
-                        scale_of(self.dpi),
-                    );
                     self.note_tops = finals.note_tops;
                     self.anchor_tops = finals.anchor_tops;
+                    self.repaginate_reader();
                     self.layout_job = None;
                     // The hits are places in lines that have just been built, so the
                     // query is asked of the page that is finally there.
@@ -9031,14 +9020,6 @@ impl View {
         self.pressed = None;
         self.close_note_bubble();
         self.content_h = page.height;
-        self.page_starts = reader_page_starts(
-            &page.sel,
-            &page.ops,
-            &page.anchor_tops,
-            page.height,
-            self.stack_page_height(),
-            scale_of(self.dpi),
-        );
         self.ops = page.ops;
         self.ops_reach = op_reach(&self.ops);
         self.ops_sorted = self.ops.windows(2).all(|w| op_top(&w[0]) <= op_top(&w[1]));
@@ -9063,6 +9044,8 @@ impl View {
         self.caret = None;
         self.sel_index = page.sel;
         self.cells = page.cells;
+        self.table_headers = page.table_headers;
+        self.repaginate_reader();
         self.sel_version += 1;
         // The hits are pairs of places in lines that have just been broken apart and
         // joined up again, so the query has to be asked of the new page. Nothing is
@@ -10754,6 +10737,14 @@ impl View {
         self.page_stack_layout().content_height / scale_of(self.dpi)
     }
 
+    fn repaginate_reader(&mut self) {
+        let k = scale_of(self.dpi);
+        let height = self.stack_page_height();
+        let bands = table_page_bands(&self.sel_index, &self.ops, &self.cells, height * k);
+        self.page_starts = reader_pages(&bands, &self.table_headers, &self.anchor_tops, self.content_h, height, k)
+            .into_iter().map(|stop| stop.top).collect();
+    }
+
     fn current_page_index(&self) -> usize {
         page_index_at(&self.page_starts, self.scroll)
     }
@@ -10768,7 +10759,13 @@ impl View {
 
     fn page_content_height(&self, index: usize) -> f32 {
         let layout = self.page_stack_layout();
-        page_content_height_for(&self.page_starts, index, scale_of(self.dpi), layout.content_height)
+        let header_height = self.page_header_height(index);
+        page_content_height_for(&self.page_starts, index, scale_of(self.dpi), layout.content_height - header_height)
+    }
+
+    fn page_header_height(&self, index: usize) -> Pt {
+        self.page_start(index).and_then(|top| repeated_header(&self.table_headers, top, self.stack_page_height()))
+            .map_or(0.0, |header| header.height * scale_of(self.dpi))
     }
 
     fn page_button_rect(&self, button: PageButton) -> D2D_RECT_F {
@@ -11468,6 +11465,7 @@ impl View {
         std::mem::swap(&mut page.page_starts, &mut self.page_starts);
         std::mem::swap(&mut page.sel_index, &mut self.sel_index);
         std::mem::swap(&mut page.cells, &mut self.cells);
+        std::mem::swap(&mut page.table_headers, &mut self.table_headers);
         self.sel_version += 1;
         std::mem::swap(&mut page.hotspots, &mut self.hotspots);
         std::mem::swap(&mut page.note_tops, &mut self.note_tops);
@@ -12421,15 +12419,26 @@ impl View {
 
         let page_w = (self.client_w - self.content_dx()).max(1.0);
         let tx = layout.left - (page_w - layout.width) * 0.5 + self.resize_page_shift();
-        target.SetTransform(&Matrix3x2::translation(tx, 0.0));
-        let up = start * scale_of(self.dpi) - top;
+        let k = scale_of(self.dpi);
+        let header = repeated_header(&self.table_headers, start, self.stack_page_height());
+        let body_top = top + header.map_or(0.0, |header| header.height * k);
+        if let Some(header) = header.filter(|_| paint.paints_text()) {
+            let header_rect = D2D_RECT_F { left: card.left, top, right: card.right, bottom: body_top };
+            target.PushAxisAlignedClip(&header_rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            target.SetTransform(&Matrix3x2::translation(tx, 0.0));
+            let doc_top = header.y * k;
+            self.draw_document(target, &header.ops, &[], doc_top - top, doc_top,
+                doc_top + header.height * k, false, true);
+            target.PopAxisAlignedClip();
+        }
+        let up = start * k - body_top;
         let content_height = self.page_content_height(index);
-        let (band_top, band_bottom) = card_band(top, content_height, up);
+        let (band_top, band_bottom) = card_band(body_top, content_height, up);
         let content_rect = D2D_RECT_F {
             left: layout.left,
-            top,
+            top: body_top,
             right: layout.left + layout.width,
-            bottom: top + content_height,
+            bottom: body_top + content_height,
         };
         target.SetTransform(&Matrix3x2::identity());
         target.PushAxisAlignedClip(&content_rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
@@ -13753,7 +13762,7 @@ fn layout_table(
         *h = head_h * k;
     }
     let header_index = table_headers.len();
-    table_headers.push(TableHeaderFragment { y: grid_top, height: head_h, ops: header_ops });
+    table_headers.push(TableHeaderFragment { y: grid_top, height: head_h, end: y, ops: header_ops });
     // The header panel is drawn before its text, so its height can only be filled
     // in once the first row has been measured.
     if let Some(Op::Rect { h, .. }) = ops.get_mut(panel) {
@@ -14909,18 +14918,28 @@ pub(crate) const PAGE_OVERLAP_LINES: usize = 2;
 /// `Page::sel` is measured in DIPs at the live render target, while the document
 /// heights and heading anchors are points. `scale` is the one conversion between those
 /// two spaces; passing `1.0` keeps the PDF path at its 72dpi coordinate system.
+#[cfg(test)]
 fn reader_page_starts(sel: &[SelLine], ops: &[Op], anchors: &[Pt], height: Pt, page_height: Pt, scale: Pt) -> Vec<Pt> {
-    reader_pages(&page_bands(sel, ops), anchors, height, page_height, scale)
+    reader_pages(&page_bands(sel, ops), &[], anchors, height, page_height, scale)
         .into_iter()
         .map(|stop| stop.top)
         .collect()
 }
 
 /// The reader's own pages, with the two lines of overlap a page turn is for.
-pub(crate) fn reader_pages(bands: &[(Pt, Pt)], anchors: &[Pt], height: Pt, page_height: Pt, scale: Pt)
+pub(crate) fn reader_pages(bands: &[(Pt, Pt)], headers: &[TableHeaderFragment], anchors: &[Pt], height: Pt, page_height: Pt, scale: Pt)
     -> Vec<PageStop>
 {
-    page_stops(bands, anchors, height, page_height, scale, PAGE_OVERLAP_LINES, |_| 0.0)
+    page_stops(bands, anchors, height, page_height, scale, PAGE_OVERLAP_LINES, |top| {
+        repeated_header(headers, top, page_height).map_or(0.0, |header| header.height)
+    })
+}
+
+fn repeated_header(headers: &[TableHeaderFragment], top: Pt, height: Pt) -> Option<&TableHeaderFragment> {
+    let index = headers.partition_point(|header| header.y <= top).checked_sub(1)?;
+    let header = &headers[index];
+    (top >= header.y + header.height - 0.01 && top < header.end && header.height <= height * 0.5)
+        .then_some(header)
 }
 
 /// A diagram occupies a vertical band even though it has no selectable text.
@@ -14931,6 +14950,40 @@ pub(crate) fn page_bands(sel: &[SelLine], ops: &[Op]) -> Vec<(Pt, Pt)> {
         _ => None,
     }));
     if bands.len() != sel.len() {
+        bands.sort_by(|a, b| a.0.total_cmp(&b.0));
+    }
+    bands
+}
+
+/// Keep rows that fit the page together. A header uses the same band as the first
+/// row if both fit. Oversized rows still have their own text-line break points.
+pub(crate) fn table_page_bands(sel: &[SelLine], ops: &[Op], cells: &[crate::cells::CellBox], limit: Pt) -> Vec<(Pt, Pt)> {
+    let mut bands = page_bands(sel, ops);
+    let mut rows = cells.iter().filter(|cell| cell.col == 0).peekable();
+    let mut groups = Vec::new();
+    let mut header_height = 0.0;
+    while let Some(row) = rows.next() {
+        let mut end = row.y + row.h;
+        if row.head {
+            header_height = if row.h <= limit * 0.5 { row.h } else { 0.0 };
+            if let Some(first) = rows.peek().filter(|first| !first.head && first.y <= end + 0.01) {
+                if first.y + first.h - row.y <= limit + 0.01 {
+                    end = first.y + first.h;
+                    rows.next();
+                }
+            }
+        }
+        let available = if row.head { limit } else { limit - header_height };
+        if end - row.y <= available + 0.01 {
+            groups.push((row.y, end));
+        }
+    }
+    if !groups.is_empty() {
+        bands.retain(|&(top, _)| {
+            let index = groups.partition_point(|&(y, _)| y <= top + 0.01);
+            index == 0 || top >= groups[index - 1].1 - 0.01
+        });
+        bands.extend(groups);
         bands.sort_by(|a, b| a.0.total_cmp(&b.0));
     }
     bands
@@ -16695,6 +16748,32 @@ mod tests {
         }
     }
 
+    #[test]
+    fn stacked_table_pages_keep_short_rows_and_repeat_the_header() {
+        let source = format!("# 学习计划\n\n| 时间 | 说明 |\n| --- | --- |\n{}",
+            "| 周二 | 先整理错题并检查每一步的运算，最后把仍然不明白的地方写下来。 |\n".repeat(9));
+        let mut window = ResizeView::new(&source);
+        window.0.reading_mode = ReadingMode::Stack;
+        window.resize(440, 350);
+        let view = &mut window.0;
+        let k = scale_of(view.dpi);
+        let header = &view.table_headers[0];
+        let first = view.cells.iter().find(|cell| !cell.head).unwrap();
+        assert!(view.page_starts.iter().all(|top| {
+            *top <= header.y + 0.01 || *top * k >= first.y + first.h - 0.01
+        }), "header separated from the first row: {:?}", view.page_starts);
+        let index = view.page_starts.iter().position(|&top| {
+            top > header.y + header.height && top < header.end
+        }).expect("continuation page");
+        view.scroll = view.page_starts[index];
+        let row = view.cells.iter().find(|cell| (cell.y - view.scroll * k).abs() < 0.01).unwrap();
+        let (x, y) = (row.x + 10.0, row.y + 4.0);
+        let (cx, cy) = view.client_point(x, y).unwrap();
+        assert!(cy > view.page_stack_layout().top + view.page_header_height(index));
+        let (doc_x, doc_y) = view.page_point(cx, cy).unwrap();
+        assert!((doc_x - x).abs() < 0.01 && (doc_y - y).abs() < 0.01);
+    }
+
     const DPI: f32 = 96.0;
 
     /// The body size a thumb test measures the end of the scroll against: the last line
@@ -17311,7 +17390,7 @@ mod tests {
             ends: Vec::new(),
         };
         let sel: Vec<SelLine> = (0..20).map(|i| line(i as f32 * 30.0)).collect();
-        let pages = reader_pages(&page_bands(&sel, &[]), &[], 600.0, 400.0, 1.0);
+        let pages = reader_pages(&page_bands(&sel, &[]), &[], &[], 600.0, 400.0, 1.0);
         let starts: Vec<Pt> = pages.iter().map(|page| page.top).collect();
         assert_eq!(starts, vec![0.0, 330.0]);
         // Lines 11 and 12 are the last two the first page holds and the first two the
@@ -17357,7 +17436,7 @@ mod tests {
             ends: Vec::new(),
         };
         let sel: Vec<SelLine> = (0..40).map(|i| line(i as f32 * 30.0)).collect();
-        let pages = reader_pages(&page_bands(&sel, &[]), &[], 1200.0, 400.0, 1.0);
+        let pages = reader_pages(&page_bands(&sel, &[]), &[], &[], 1200.0, 400.0, 1.0);
         assert_eq!(pages.iter().map(|page| page.first).collect::<Vec<_>>(), [0, 11, 22, 33]);
         assert_eq!(pages.iter().map(|page| page.last).collect::<Vec<_>>(), [13, 24, 35, 40]);
         assert_eq!(
@@ -17388,7 +17467,7 @@ mod tests {
         // A document that fits one page is one page, and it holds all of it.
         let short: Vec<SelLine> = (0..3).map(|i| line(i as f32 * 30.0)).collect();
         assert_eq!(
-            reader_pages(&page_bands(&short, &[]), &[], 90.0, 400.0, 1.0),
+            reader_pages(&page_bands(&short, &[]), &[], &[], 90.0, 400.0, 1.0),
             vec![PageStop { top: 0.0, first: 0, last: 3, foot: 90.0 }]
         );
     }
@@ -17411,7 +17490,7 @@ mod tests {
         let sel: Vec<SelLine> = (0..6).map(|i| line(i as f32 * 30.0)).collect();
         // Sixty points of page against thirty point lines: two lines a page, and the two
         // lines of overlap are cut to the one line a turn has to leave room for.
-        let pages = reader_pages(&page_bands(&sel, &[]), &[], 200.0, 60.0, 1.0);
+        let pages = reader_pages(&page_bands(&sel, &[]), &[], &[], 200.0, 60.0, 1.0);
         assert_eq!(pages.iter().map(|page| page.first).collect::<Vec<_>>(), [0, 1, 2, 3, 4]);
         assert_eq!(pages.iter().map(|page| page.last).collect::<Vec<_>>(), [2, 3, 4, 5, 6]);
         for pair in pages.windows(2) {
