@@ -49,3 +49,45 @@ pub fn typeset_hyphenated(
     let plan = breaking::break_paragraph(&para, opts);
     (para, plan)
 }
+
+/// Keep ordinary wrapping when it fits. If a long word or number still overflows,
+/// offer unmarked breaks inside the affected text as a last resort.
+pub fn typeset_fitting(
+    text: &str,
+    spacing: &Spacing,
+    style: StyleId,
+    spans: &[paragraph::StyleSpan],
+    hyphenation: &Hyphenation<'_>,
+    opts: &BreakOptions,
+    measure: &mut dyn paragraph::Measure,
+) -> (Paragraph, Plan) {
+    let (para, plan) = typeset_hyphenated(text, spacing, style, spans, hyphenation, opts, measure);
+    let mut points = Vec::new();
+    for line in &plan.lines {
+        let shrink = if line.is_ragged() { 0.0 } else { line.shrink };
+        if line.natural - shrink <= line.target + line.hang + 0.01 {
+            continue;
+        }
+        let mut ranges = para.items[line.items.clone()].iter().filter_map(|item| match *item {
+            Item::Box { node } => Some(&para.node(node).text),
+            _ => None,
+        });
+        let Some(first) = ranges.next() else { continue };
+        let end = ranges.next_back().unwrap_or(first).end;
+        let mut previous = false;
+        for (at, ch) in text[first.start..end].char_indices() {
+            let can_split = matches!(unicode_linebreak::break_property(ch as u32),
+                unicode_linebreak::BreakClass::Alphabetic | unicode_linebreak::BreakClass::Numeric);
+            if previous && can_split && ch.is_alphanumeric() {
+                points.push(first.start + at);
+            }
+            previous = can_split && ch.is_alphanumeric();
+        }
+    }
+    if points.is_empty() {
+        return (para, plan);
+    }
+    let mut fallback = *opts;
+    fallback.tight_box = true;
+    typeset_hyphenated(text, spacing, style, spans, &Hyphenation { points: &points, width: 0.0 }, &fallback, measure)
+}

@@ -10238,12 +10238,8 @@ fn layout_block(
     spacing.punctuation_compression = theme.punctuation_compression;
     let mut opts = BreakOptions::new(column);
     opts.ragged = set_ragged(b.ragged(), theme, size, column);
-    // A heading that will not fit hangs, and that is the end of it: hyphenating a
-    // heading is an error, and a reader widens the window. A line of code has nowhere
-    // to hang *to* -- there is no horizontal scroll -- so the characters past the
-    // measure are not merely off the edge but unreadable. Code therefore asks to break
-    // rather than hang, which is what `tight_box` says, and gets a cut offered at
-    // every character to do it with.
+    // A fence already has unmarked character breaks. Prose adds them only if
+    // the normal line-break plan overflows.
     opts.tight_box = b.kind == BlockKind::Code;
     opts.hanging_punctuation = theme.hanging_punctuation_em * size;
     opts.par_indent = if b.kind == BlockKind::Paragraph && hang == 0.0 {
@@ -10256,7 +10252,8 @@ fn layout_block(
     // The paragraph under measurement, opened so that each word's width is looked
     // up by the paragraph's address instead of by hashing the whole of it.
     let _paragraph = font.begin_paragraph(text);
-    let (para, plan) = typeset_hyphenated(
+    let typeset_block = if b.kind == BlockKind::Code { typeset_hyphenated } else { rubrica_type::typeset_fitting };
+    let (para, plan) = typeset_block(
         text,
         &spacing,
         StyleId(base as u16),
@@ -19221,6 +19218,22 @@ mod tests {
         assert_eq!(baseline("14:00"), baseline("公"));
         let formula_time = page.sel.iter().find(|l| selected_text(l) == "14:00").unwrap();
         assert!(formula_time.h > time.h, "the fraction needs vertical room");
+    }
+
+    #[test]
+    fn oversized_numbers_wrap_in_prose_headings_and_links_without_extra_marks() {
+        let n = "0123456789".repeat(9);
+        let source = format!("编号 {n} 已归档。\n\n## {n}\n\n[{n}](#{n})\n");
+        let mut font = FontEngine::new().expect("DirectWrite");
+        let mut math = MathStore::new();
+        let mut diagrams = DiagramStore::new();
+        let mut objects = Objects::new(None, None, &mut math, &mut diagrams);
+        let doc = Document::parse(&source);
+        let page = build_ops(&mut font, &Theme::default(), &doc, 400.0, 96.0, &mut objects, None);
+        let right = (page.left + page.column) * scale_of(96.0);
+        assert!(page.sel.iter().flat_map(|line| &line.ends).all(|&x| x <= right + 0.1));
+        assert_eq!(page.sel.iter().flat_map(|line| &line.chars).filter(|c| c.is_ascii_digit()).count(), n.len() * 3);
+        assert_eq!(page.hyphens.marks, 0);
     }
 
     #[test]
