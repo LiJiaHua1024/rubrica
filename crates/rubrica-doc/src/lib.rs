@@ -212,6 +212,8 @@ pub struct Block {
     pub sources: Vec<SourceSpan>,
     /// How many block quotes contain this block.
     pub quote_depth: u8,
+    /// Identities of the enclosing quotes, outermost first.
+    pub quote_path: Vec<u32>,
     pub list: Option<ListInfo>,
     /// The depth of the list whose item contains this block, if any.
     ///
@@ -373,7 +375,7 @@ impl Block {
     pub fn literal(kind: BlockKind, text: String) -> Self {
         Self { kind, spans: vec![Span { range: 0..text.len(), style: InlineStyle::EMPTY }],
             sources: vec![SourceSpan { range: 0..text.len(), source: 0 }],
-            text, quote_depth: 0, list: None, item_depth: None, task: None, table: None,
+            text, quote_depth: 0, quote_path: Vec::new(), list: None, item_depth: None, task: None, table: None,
             objects: Vec::new(), actions: Vec::new(), lang: None, diagram: None,
             diagram_error: None, scripts: Scripts::default(), highlights: Highlights::default() }
     }
@@ -1099,7 +1101,8 @@ struct Builder<'a> {
     /// field of its own, and a space parts it from the field before unless the
     /// writing on the two sides says otherwise; see [`boundary_wants_space`].
     separate: bool,
-    quote_depth: u8,
+    quote_path: Vec<u32>,
+    next_quote: u32,
     /// One entry per open list, holding its info and the next item number.
     lists: Vec<(ListInfo, u64)>,
     /// How many `Tag::Item`s are open. Non-zero while a block is being read inside a
@@ -1410,7 +1413,10 @@ impl Builder<'_> {
                 self.html = Some(String::new());
             }
             Tag::Heading { level, .. } => self.open(BlockKind::Heading(as_level(level))),
-            Tag::BlockQuote(_) => self.quote_depth = self.quote_depth.saturating_add(1),
+            Tag::BlockQuote(_) => {
+                self.quote_path.push(self.next_quote);
+                self.next_quote += 1;
+            }
             Tag::List(start) => {
                 let ordered = start.is_some();
                 self.lists.push((
@@ -1607,7 +1613,7 @@ impl Builder<'_> {
                 self.close();
                 self.note = None;
             }
-            TagEnd::BlockQuote(_) => self.quote_depth = self.quote_depth.saturating_sub(1),
+            TagEnd::BlockQuote(_) => { self.quote_path.pop(); }
             TagEnd::List(_) => {
                 self.lists.pop();
             }
@@ -1776,7 +1782,8 @@ impl Builder<'_> {
             text: String::new(),
             spans: Vec::new(),
             sources: Vec::new(),
-            quote_depth: self.quote_depth,
+            quote_depth: u8::try_from(self.quote_path.len()).unwrap_or(u8::MAX),
+            quote_path: self.quote_path.clone(),
             list,
             // The innermost open list, if an item of it is open: the level a block
             // joining now has to be indented to.
@@ -2127,6 +2134,7 @@ fn piece(base: &Block, range: std::ops::Range<usize>, kind: BlockKind) -> Option
             source: s.source + range.start.max(s.range.start) - s.range.start, range: part,
         })).collect(),
         quote_depth: base.quote_depth,
+        quote_path: base.quote_path.clone(),
         list: None,
         item_depth: base.item_depth,
         task: None,

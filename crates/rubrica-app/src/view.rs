@@ -9525,6 +9525,7 @@ struct Ctx<'a> {
 /// One block plus where on the page it belongs.
 struct Blk<'a> {
     b: &'a Block,
+    quote_in_block: bool,
     text: &'a str,
     spans: &'a [StyleSpan],
     base: usize,
@@ -10662,7 +10663,7 @@ fn layout_block(
             }
         }
     }
-    if b.quote_depth > 0 {
+    if blk.quote_in_block && b.quote_depth > 0 {
         // The bar down the side of the block, standing in front of the block's own ops
         // rather than behind them: it is drawn out in the margin, where it is over
         // nothing, and this is the order the list has to be in for the page to find the
@@ -12761,6 +12762,7 @@ impl View {
                 &ctx,
                 &Blk {
                     b,
+                    quote_in_block: true,
                     text: &p.text,
                     spans: &p.spans,
                     base: p.base,
@@ -16082,6 +16084,10 @@ pub fn build_in_chunks(
         };
         for ((b, p), &level) in window.iter().zip(&prepared).zip(&list_hang[start..end]) {
             let base_left = left;
+            let previous_bottom = y;
+            let shared_quotes = previous.map_or(0, |prev| {
+                prev.quote_path.iter().zip(&b.quote_path).take_while(|(a, b)| a == b).count()
+            });
             // Offsets are computed against the block's own text, which already carries
             // the list marker, so they need no shifting.
             let (hyphens, hyphen_width) =
@@ -16146,11 +16152,14 @@ pub fn build_in_chunks(
             // The block starts at its own left and the marker hangs out of it: no extra
             // indent is added here for a list, because the lines under the marker give that
             // width back themselves, at the width the marker actually has.
+            let block_start = y;
+            let op_start = ops.len();
             y = layout_block(
                 font,
                 &ctx,
                 &Blk {
                     b,
+                    quote_in_block: false,
                     text: &p.text,
                     spans: &p.spans,
                     base: p.base,
@@ -16169,6 +16178,17 @@ pub fn build_in_chunks(
                 &mut Out { ops: &mut ops, hots: &mut hots, sel: &mut sel, hyphens: &mut breaks, wide: &mut wide, table_headers: &mut table_headers, table_spans: &mut table_spans, note_spans: &mut note_spans, math_texts: &mut math_texts, cells: &mut cells, capsules_drawn: &mut capsules_drawn },
                 y,
             );
+            if b.quote_depth > 0 && y > block_start {
+                let step = theme.quote_indent_em * theme.base;
+                let gap = theme.quote_bar_gap_em * theme.base;
+                let rails = (1..=usize::from(b.quote_depth)).map(|depth| {
+                    let x = (base_left + depth as Pt * step).min(left) - gap;
+                    let top = if depth <= shared_quotes { previous_bottom } else { block_start };
+                    Op::Line { x0: x * k, y0: top * k, x1: x * k, y1: y * k,
+                        thickness: theme.base * 0.07 * k, color: ColorRole::Muted }
+                });
+                ops.splice(op_start..op_start, rails);
+            }
         }
         laid = end;
         window_blocks = LAYOUT_CHUNK_BLOCKS;
@@ -16226,6 +16246,7 @@ pub fn build_in_chunks(
                     &ctx,
                     &Blk {
                         b: nb,
+                        quote_in_block: true,
                         text: &p.text,
                         spans: &p.spans,
                         base: p.base,
@@ -19767,6 +19788,26 @@ mod tests {
                 op_top(&w[1]),
             );
         }
+    }
+
+    #[test]
+    fn quote_rules_span_nested_blocks_and_tables_but_stop_between_quotes() {
+        let doc = Document::parse("> 第一段。\n>\n> > 子引用。\n>\n> | 时间 | 内容 |\n> | --- | --- |\n> | 周二 | 练习 |\n\n> 新引用。\n");
+        let mut font = FontEngine::new().expect("DirectWrite");
+        let mut math = MathStore::new();
+        let mut diagrams = DiagramStore::new();
+        let mut objects = Objects::new(None, None, &mut math, &mut diagrams);
+        let page = build_ops(&mut font, &Theme::default(), &doc, 700.0, 96.0, &mut objects, None);
+        let rails: Vec<_> = page.ops.iter().filter_map(|op| match op {
+            Op::Line { x0, x1, y0, y1, color: ColorRole::Muted, .. } if x0 == x1 => Some((*x0, *y0, *y1)),
+            _ => None,
+        }).collect();
+        assert_eq!(rails.len(), 5);
+        let outer: Vec<_> = rails.iter().filter(|rail| rail.0 == rails[0].0).collect();
+        assert_eq!(outer.len(), 4);
+        assert_eq!(outer[0].2, outer[1].1);
+        assert_eq!(outer[1].2, outer[2].1);
+        assert!(outer[2].2 < outer[3].1);
     }
 
     /// A highlight is a band under its words, so it is filed before the line's own
