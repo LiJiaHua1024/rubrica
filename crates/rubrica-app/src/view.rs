@@ -2282,7 +2282,7 @@ pub struct View {
     /// not draw a flat one.
     frame_brush: Option<ID2D1SolidColorBrush>,
     /// How many there are, next to the box.
-    find_label: Vec<PaintRun>,
+    find_label: Option<(IDWriteTextLayout, f32, f32)>,
     hit_brush: Option<ID2D1SolidColorBrush>,
     focus_brush: Option<ID2D1SolidColorBrush>,
     /// The close control's background while the pointer holds it, the system's own
@@ -2907,11 +2907,9 @@ const FIND_H: f32 = 36.0;
 const FIND_EDGE: f32 = 16.0;
 /// Space at the bar's right for the count of what was found, which the box cannot have:
 /// a query is read from its start, and the number belongs out of the way of that.
-const FIND_COUNT: f32 = 96.0;
+const FIND_COUNT: f32 = 112.0;
 const FIND_PAD: f32 = 6.0;
-/// The size of what is written in the bar, as a fraction of the reader's: the query in
-/// the box and the count beside it are one sentence, so they are set at one size.
-const FIND_TEXT: f32 = 0.85;
+const FIND_TEXT: f32 = 14.0;
 /// The id the box's notifications come back with, since a child window has no other way
 /// to say which of its parent's children is speaking.
 const FIND_EDIT_ID: usize = 0x5141;
@@ -2919,10 +2917,10 @@ const FIND_EDIT_ID: usize = 0x5141;
 /// The panel's rect, measured from the top of the *window* -- the bar is pinned to the
 /// glass, not to the page.
 fn find_panel(client_w: f32, dpi: f32) -> (f32, f32, f32, f32) {
-    // A window narrower than the bar gives up width rather than hanging off the left edge,
-    // where a box with no words beside it is all that would be left of it.
-    let w = FIND_W.min((client_w - 2.0 * FIND_EDGE).max(0.0));
-    (client_w - FIND_EDGE - w, top_bar_height(dpi) + 8.0, w, FIND_H)
+    let scale = unit_px(dpi);
+    let edge = (FIND_EDGE * scale).min(client_w * 0.25);
+    let w = (FIND_W * scale).min(client_w - 2.0 * edge);
+    (client_w - edge - w, top_bar_height(dpi) + 8.0 * scale, w, FIND_H * scale)
 }
 
 /// The text box inside the panel, in the panel's own units -- the ones `find_panel`
@@ -2930,33 +2928,29 @@ fn find_panel(client_w: f32, dpi: f32) -> (f32, f32, f32, f32) {
 /// is placed in physical pixels, which is a different coordinate system even where the
 /// two are the same size; `position_edit` is where they are turned into one another,
 /// and it is the only place that is allowed to multiply anything.
-fn find_edit(client_w: f32, line: Pt, dpi: f32) -> (i32, i32, i32, i32) {
+fn find_edit(client_w: f32, dpi: f32) -> (i32, i32, i32, i32) {
     let (x, y, w, h) = find_panel(client_w, dpi);
-    let box_w = (w - 2.0 * FIND_PAD - FIND_COUNT).max(48.0);
-    // Tall enough for the line the monitor has scaled the words to, plus a
-    // little air above and below it. The words are `line` tall on a 96 dpi
-    // screen and proportionally taller on one that has been scaled -- the same
-    // factor `shape_find_label` puts on the count beside the box, so the two
-    // stay one sentence instead of one shrinking against the other.
-    let box_h = (line + 2.0 * FIND_PAD).max(h - 2.0 * FIND_PAD).max(12.0);
+    let scale = unit_px(dpi);
+    let pad = (FIND_PAD * scale).min(w * 0.1);
+    let count = (FIND_COUNT * scale).min(w * 0.45);
     (
-        (x + FIND_PAD) as i32,
-        (y + FIND_PAD) as i32,
-        box_w as i32,
-        box_h as i32,
+        (x + pad).round() as i32,
+        (y + FIND_PAD * scale).round() as i32,
+        (w - 2.0 * pad - count).floor() as i32,
+        (h - 2.0 * FIND_PAD * scale).floor() as i32,
     )
 }
 
 /// Where the panel's search box goes: across the panel, the same small air in from each
 /// edge that the panel leaves around its rows, and the height the rows were moved down by.
-fn tree_search_box(panel_w: f32, line: Pt, dpi: f32) -> (i32, i32, i32, i32) {
-    let pad = 6.0;
-    let box_h = (line + 2.0 * pad).max(TREE_SEARCH_H - 2.0 * pad).max(12.0);
+fn tree_search_box(panel_w: f32, dpi: f32) -> (i32, i32, i32, i32) {
+    let scale = unit_px(dpi);
+    let pad = 6.0 * scale;
     (
         pad as i32,
         (top_bar_height(dpi) + pad) as i32,
         (panel_w - 2.0 * pad).max(48.0) as i32,
-        box_h as i32,
+        ((TREE_SEARCH_H - 6.0) * scale) as i32,
     )
 }
 
@@ -4193,7 +4187,7 @@ fn new_view(
         edit_font: None,
         edit_brush: None,
         frame_brush: None,
-        find_label: Vec::new(),
+        find_label: None,
         hit_brush: None,
         focus_brush: None,
         cap_red_brush: None,
@@ -9209,8 +9203,7 @@ impl View {
         if let Some(font) = self.edit_font {
             let _ = SendMessageW(edit, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
         }
-        let line = self.theme.base * FIND_TEXT * scale_of(self.dpi);
-        let (x, y, w, h) = find_edit((self.client_w - self.content_dx()).max(1.0), line, self.dpi);
+        let (x, y, w, h) = find_edit((self.client_w - self.content_dx()).max(1.0), self.dpi);
         // The bar and the box are drawn in the render target's unit, and the window
         // manager places a child in pixels of its own -- two coordinate systems, and
         // this the one place that turns the first into the second. It is a conversion
@@ -9244,12 +9237,7 @@ impl View {
         // only way to ask for a size that matches the text beside it. Weight 400 is
         // regular; the character set is left to the system, so a reader whose locale is
         // not Latin gets a face that can hold their own words.
-        // A point is 4/3 of a pixel at 96 dpi, and `scale_of` says what the monitor
-        // has made of it since. The count beside the box is scaled by the same
-        // factor -- `shape_find_label` reads this size through it -- so a query and
-        // the number of what it found are one sentence at every scale, instead of
-        // one that shrinks against the other as the display scales.
-        let height = -((self.theme.base * FIND_TEXT * scale_of(self.dpi)).round() as i32);
+        let height = -((FIND_TEXT * unit_px(self.dpi)).round() as i32);
         let font = CreateFontW(
             height,
             0,
@@ -9366,8 +9354,7 @@ impl View {
         if let Some(font) = self.edit_font {
             let _ = SendMessageW(edit, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
         }
-        let line = self.theme.base * FIND_TEXT * scale_of(self.dpi);
-        let (x, y, w, h) = tree_search_box(self.tree_width, line, self.dpi);
+        let (x, y, w, h) = tree_search_box(self.tree_width, self.dpi);
         // The panel is drawn in the render target's unit and the window manager places a
         // child in pixels of its own -- the same conversion `position_edit` makes, and of
         // 1.0 for the same reason: the target is pinned to `TARGET_DPI`, not because the
@@ -9394,7 +9381,7 @@ impl View {
     fn apply_find(&mut self, query: &str, scroll: bool) {
         if query.is_empty() {
             self.find = Some(Find::default());
-            self.find_label.clear();
+            self.find_label = None;
             return;
         }
         // The needle is the whole page's characters, and only the page being laid out
@@ -9447,7 +9434,7 @@ impl View {
     /// reader who has finished looking is going on reading what they found.
     unsafe fn close_find(&mut self, hwnd: HWND) {
         self.find = None;
-        self.find_label.clear();
+        self.find_label = None;
         if let Some(edit) = self.edit {
             let _ = ShowWindow(edit, SW_HIDE);
         }
@@ -9463,6 +9450,7 @@ impl View {
     unsafe fn draw_find(&self, target: &ID2D1RenderTarget) {
         let panel_w = (self.client_w - self.content_dx()).max(1.0);
         let Some(brush) = self.brushes.get(&ColorRole::Surface).cloned() else { return };
+        target.SetTransform(&Matrix3x2::translation(self.content_dx(), 0.0));
         let (px, py, pw, ph) = find_panel(panel_w, self.dpi);
         let r = D2D_RECT_F { left: px, top: py, right: px + pw, bottom: py + ph };
         target.FillRectangle(&r, &brush);
@@ -9471,8 +9459,7 @@ impl View {
         // Stroking the path instead would put a half-unit on each side of it, which on
         // a bar this small reads as a smudge rather than an edge.
         if let Some(frame) = self.frame_brush.clone() {
-            let line = self.theme.base * FIND_TEXT * scale_of(self.dpi);
-            let (ex, ey, ew, eh) = find_edit(panel_w, line, self.dpi);
+            let (ex, ey, ew, eh) = find_edit(panel_w, self.dpi);
             let r = D2D_RECT_F {
                 left: ex as f32 - 1.0,
                 top: ey as f32 - 1.0,
@@ -9481,50 +9468,42 @@ impl View {
             };
             target.FillRectangle(&r, &frame);
         }
-        self.draw_runs(target, &self.find_label, 0.0);
+        if let (Some((label, width, box_h)), Some(ink)) =
+            (&self.find_label, self.brushes.get(&ColorRole::Muted))
+        {
+            let pad = FIND_PAD * unit_px(self.dpi);
+            let origin = Vector2::new(px + pw - pad - width, py + (ph - box_h) * 0.5);
+            target.DrawTextLayout(origin, label, ink, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        }
+        target.SetTransform(&Matrix3x2::identity());
     }
 
     /// How many there are, and which one this is, set in the space kept at the bar's right.
     fn shape_find_label(&mut self) {
-        self.find_label.clear();
+        self.find_label = None;
         let Some(f) = self.find.as_ref() else { return };
         if f.query.is_empty() {
             return;
         }
         let text = find_count_in(self.lang, f.focus, f.marks.len());
-        let k = scale_of(self.dpi);
-        let size = self.theme.base * FIND_TEXT;
-        let req = FaceRequest {
-            family: self.theme.fonts.family(Role::Body, false).to_string(),
-            cjk_family: self.theme.fonts.family(Role::Body, true).to_string(),
-            japanese_family: self.theme.fonts.japanese[Role::Body as usize].clone(),
-            korean_family: self.theme.fonts.korean[Role::Body as usize].clone(),
-            cjk_italic: Some(false),
-            fallback: self.theme.fonts.fallback.clone(),
-            weight: 400,
-            italic: false,
-        };
-        let runs = self.font.shape_runs(&text, 0..text.len(), &req, size, 0.02);
-        let width: f32 = runs.iter().map(|r| r.width() * k).sum();
-        let (px, py, pw, ph) = find_panel((self.client_w - self.content_dx()).max(1.0), self.dpi);
-        // The count is set against the bar's right edge, but never so far left that
-        // it runs under the box: the room reserved for it is a guess at how wide a
-        // count can be, and a long one in a wide count of hits would otherwise have
-        // its first figures hidden behind the control, which is a child window and
-        // is painted after its parent.
-        let floor = px + FIND_PAD + (pw - 2.0 * FIND_PAD - FIND_COUNT).max(48.0) + FIND_PAD;
-        let mut at = (px + pw - FIND_PAD - width).max(floor);
-        let baseline = py + ph / 2.0 + size * k * 0.35;
-        let mut label = Vec::new();
-        for r in &runs {
-            if let Some(mut p) = paint_run(&self.font, r, 0.0, 0.0, k, ColorRole::Muted, Some(&text)) {
-                p.x = at;
-                p.baseline = baseline;
-                at += r.width() * k;
-                label.push(p);
-            }
+        let scale = unit_px(self.dpi);
+        let pad = FIND_PAD * scale;
+        let size = FIND_TEXT * scale;
+        let panel_w = (self.client_w - self.content_dx()).max(1.0);
+        let (px, _, pw, _) = find_panel(panel_w, self.dpi);
+        let (ex, _, ew, _) = find_edit(panel_w, self.dpi);
+        let room = px + pw - (ex + ew) as f32 - pad * 2.0;
+        if room > 0.0 {
+            let label = self.font.ui_label(&text, "Segoe UI", size, room.max(500.0));
+            self.find_label = label.filter(|(_, width, _)| *width <= room).or_else(|| {
+                let compact = if f.marks.len() > 1 {
+                    format!("{}/{}", f.focus + 1, f.marks.len())
+                } else {
+                    text
+                };
+                self.font.ui_label(&compact, "Segoe UI", size, room)
+            });
         }
-        self.find_label = label;
     }
 }
 
@@ -11086,8 +11065,7 @@ impl View {
     /// Where the panel's rows begin: under the top bar and under the search box, which
     /// sits in the panel's own top rather than over the page.
     fn tree_row_top(&self) -> f32 {
-        let line = self.theme.base * FIND_TEXT * scale_of(self.dpi);
-        let (_, y, _, h) = tree_search_box(self.tree_width, line, self.dpi);
+        let (_, y, _, h) = tree_search_box(self.tree_width, self.dpi);
         (y + h) as f32 + 6.0 * unit_px(self.dpi)
     }
 
@@ -12355,7 +12333,6 @@ impl View {
                 self.draw_note_bubble(&target);
                 target.PopAxisAlignedClip();
                 if self.find.is_some() {
-                    target.SetTransform(&Matrix3x2::translation(self.content_dx(), 0.0));
                     self.draw_find(&target);
                 }
                 target.SetTransform(&Matrix3x2::identity());
@@ -16738,7 +16715,7 @@ mod tests {
             assert!(cancel.load(Ordering::Relaxed), "do not keep typesetting the abandoned width during the drag");
             let mut rect = RECT::default();
             unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowRect(window.0.edit.unwrap(), &mut rect).unwrap(); }
-            assert_eq!(rect.right - rect.left, find_edit(width as f32, Theme::DESIGN_BASE * FIND_TEXT * 4.0 / 3.0, DPI).2);
+            assert_eq!(rect.right - rect.left, find_edit(width as f32, DPI).2);
         }
         unsafe { window.0.finish_resize(window.0.hwnd); }
         assert_eq!(window.0.layout_epoch, epoch + 1, "a heavy resize reflows once at its final width");
@@ -17329,7 +17306,7 @@ mod tests {
                 // number already in pixels, so it is asked about here too.
                 for dx in [0.0, 200.0] {
                     let (px, py, pw, ph) = find_panel(w, dpi);
-                    let (ex, ey, ew, eh) = find_edit(w, Theme::DESIGN_BASE * FIND_TEXT * 4.0 / 3.0, dpi);
+                    let (ex, ey, ew, eh) = find_edit(w, dpi);
                     // Drawn: the box `draw_find` frames, which it fills a pixel proud of
                     // on every side so what shows is a line of exactly one unit.
                     let (fl, ft, fr, fb) = (ex as f32 - 1.0, ey as f32 - 1.0, (ex + ew) as f32 + 1.0, (ey + eh) as f32 + 1.0);
@@ -17337,7 +17314,7 @@ mod tests {
                     // The count's room is measured inside the panel, which the dock
                     // shifts whole, so it is the same question with or without a tree.
                     assert!(
-                        (ex + ew) as f32 <= px + pw - FIND_COUNT + 1.0,
+                        (ex + ew) as f32 <= px + pw - (FIND_COUNT * unit_px(dpi)).min(pw * 0.45) + 1.0,
                         "at {dpi} dpi the box took the count's room"
                     );
                     assert!(ft >= py - 0.5 && fb <= py + ph + 0.5, "at {dpi} dpi the box left the bar's height");
@@ -17899,7 +17876,7 @@ mod tests {
         assert!(!in_find_panel(tx + track / 2.0, py + ph / 2.0, 1080.0, DPI), "and the grip is still a press");
         // The box sits inside the panel, with the count's room left at its right -- in
         // the panel's own units, which are the only ones the two of them share.
-        let (ex, ey, ew, eh) = find_edit(1080.0, Theme::DESIGN_BASE * FIND_TEXT * 4.0 / 3.0, DPI);
+        let (ex, ey, ew, eh) = find_edit(1080.0, DPI);
         assert!(ex as f32 >= px - 1.0, "the box left the bar: {ex}");
         assert!((ex + ew) as f32 <= (px + pw - FIND_COUNT) + 1.0, "the box took the count's room");
         assert!(ey as f32 >= py - 1.0 && (ey + eh) as f32 <= (py + ph) + 1.0);
@@ -17916,7 +17893,7 @@ mod tests {
     fn the_box_lands_inside_the_window_the_manager_will_place_it_in() {
         let k = unit_px(window_target_properties().dpiX);
         for w in [640.0, 1080.0, 1920.0] {
-            let (ex, ey, ew, eh) = find_edit(w, Theme::DESIGN_BASE * FIND_TEXT * 4.0 / 3.0, DPI);
+            let (ex, ey, ew, eh) = find_edit(w, DPI);
             assert!((ex as f32 + ew as f32) * k <= w + 1.0, "the box went over the edge at {w}px");
             assert!(
                 (ey as f32 + eh as f32) * k <= find_panel(w, DPI).1 + FIND_H + 1.0,
@@ -17930,7 +17907,7 @@ mod tests {
         for w in [180.0, 320.0, 1080.0] {
             let (px, _, pw, _) = find_panel(w, DPI);
             assert!(px >= 0.0 && px + pw <= w, "the bar left the window at {w}px: {px}+{pw}");
-            let (ex, _, ew, _) = find_edit(w, Theme::DESIGN_BASE * FIND_TEXT * 4.0 / 3.0, DPI);
+            let (ex, _, ew, _) = find_edit(w, DPI);
             assert!(ew > 40, "and left nothing to type into at {w}px");
             assert!((ex + ew) as f32 <= w + 1.0, "the box went over the edge at {w}px");
         }
@@ -17942,9 +17919,40 @@ mod tests {
     /// starts reading as somewhere a thing has been typed.
     #[test]
     fn the_box_is_taller_than_the_line_it_holds() {
-        let (_, _, _, eh) = find_edit(1080.0, Theme::DESIGN_BASE * FIND_TEXT * 4.0 / 3.0, DPI);
-        let line = Theme::DESIGN_BASE * FIND_TEXT * 4.0 / 3.0;
+        let (_, _, _, eh) = find_edit(1080.0, DPI);
+        let line = FIND_TEXT;
         assert!(eh as f32 >= line + 6.0, "the box is {eh}px for a {line:.1}px line");
+    }
+
+    #[test]
+    fn the_find_count_fits_at_large_reading_zoom_with_the_workspace_tree_open() {
+        let mut window = ResizeView::new("A result");
+        let view = &mut window.0;
+        view.lang = Language::ZhCn;
+        view.dpi = 192.0;
+        view.client_w = 640.0;
+        view.tree_visible = true;
+        view.find = Some(Find::default());
+        let find = view.find.as_mut().unwrap();
+        find.query = "result".into();
+        find.marks.resize(1500, Selection {
+            from: Caret { line: 0, ch: 0 },
+            to: Caret { line: 0, ch: 1 },
+        });
+        find.focus = 1499;
+        view.shape_find_label();
+        let (_, before, _) = view.find_label.as_ref().unwrap();
+        let before = *before;
+
+        view.theme.set_zoom(Zoom::nearest_percent(207.0));
+        view.shape_find_label();
+        let (_, width, height) = view.find_label.as_ref().unwrap();
+        let area = view.client_w - view.content_dx();
+        let (px, _, pw, ph) = find_panel(area, view.dpi);
+        let (ex, _, ew, _) = find_edit(area, view.dpi);
+        assert_eq!(*width, before);
+        assert!(*width <= px + pw - (ex + ew) as f32 - FIND_PAD * 2.0);
+        assert!(*height <= ph);
     }
 
     #[test]
