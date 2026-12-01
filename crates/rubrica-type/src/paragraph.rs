@@ -7,7 +7,7 @@
 
 use std::ops::Range;
 
-use crate::classify::{is_cjk_punct, is_compressible_punct, punctuation, PunctuationKind, Role};
+use crate::classify::{is_bidi_control, is_cjk_punct, is_compressible_punct, punctuation, PunctuationKind, Role};
 use crate::units::{INFINITY, Pt};
 
 /// Identifies a run style in the caller's style table. Opaque to this crate.
@@ -286,7 +286,7 @@ pub struct MonospaceMeasure {
 
 impl Measure for MonospaceMeasure {
     fn advance(&mut self, text: &str, range: Range<usize>, _style: StyleId) -> Pt {
-        let n = text[range].chars().count() as Pt;
+        let n = text[range].chars().filter(|&ch| !is_bidi_control(ch)).count() as Pt;
         n * self.size * self.factor
     }
 }
@@ -512,10 +512,12 @@ pub fn build(
 
         if !core.is_empty() {
             let range = seg.start + lead..seg.start + lead + core.len();
-            let first = core.chars().next().unwrap();
-            let role = Role::of(first);
+            let mut ink = core.chars().filter(|&ch| !is_bidi_control(ch));
+            let first = ink.next();
+            let last = ink.next_back().or(first);
+            let role = first.map_or(Role::Other, Role::of);
             let style = StyleSpan::resolve(opts.spans, range.start, opts.style_of);
-            if let Some(prev_ch) = prev {
+            if let (Some(prev_ch), Some(first)) = (prev, first) {
                 // Getting here means no whitespace separates the two boxes, because
                 // any leading or trailing run of it has already been emitted as a
                 // space, which clears `prev`. So the boundary is a cut: use the
@@ -536,11 +538,9 @@ pub fn build(
                     p.items.push(Item::join());
                 }
             }
-            let natural = measure.advance(text, range.clone(), style);
+            let natural = if first.is_none() { 0.0 } else { measure.advance(text, range.clone(), style) };
             let (ascent, descent) = measure.extent(text, range.clone(), style);
-            let punctuation = core
-                .chars()
-                .next()
+            let punctuation = first
                 .filter(|ch| is_compressible_punct(*ch))
                 .map(punctuation);
             // Only a mark whose ink sits at one end of its box has a blank side to
@@ -572,7 +572,7 @@ pub fn build(
                 kind: NodeKind::Text,
             });
             p.items.push(Item::Box { node: id });
-            prev = Some(core.chars().next_back().unwrap());
+            prev = last.or(prev);
         }
 
         let split_here = hyphen_set.binary_search(&seg.end).is_ok() && trailing.is_empty();

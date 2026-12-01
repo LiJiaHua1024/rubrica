@@ -10139,19 +10139,26 @@ fn mark_line(
         let start = edge(range.start).map_or(*x0, |m| m.1);
         if range.start > *consumed {
             let gap = &text[*consumed..range.start];
-            let n = gap.chars().count().max(1) as Pt;
+            let n = gap.chars().filter(|&ch| !rubrica_type::classify::is_bidi_control(ch)).count().max(1) as Pt;
             // Between directional runs, use the adjacent visual edges, not the
             // potentially distant leading caret of the next logical character.
             let from = if at <= *x0 || at >= *x1 { at } else { start };
             let to = if from <= *x0 { *x0 } else if from >= *x1 { *x1 } else { from };
-            for (i, c) in gap.chars().enumerate() {
+            let mut i = 0;
+            for c in gap.chars() {
                 l.chars.push(c);
                 l.xs.push((from + (to - from) * i as Pt / n) * k);
-                l.ends.push((from + (to - from) * (i + 1) as Pt / n) * k);
+                i += usize::from(!rubrica_type::classify::is_bidi_control(c));
+                l.ends.push((from + (to - from) * i as Pt / n) * k);
             }
         }
         for (byte, c) in text[range.clone()].char_indices() {
-            let (_, a, b) = edge(range.start + byte).unwrap_or((0, *x0, *x1));
+            let (_, a, b) = if rubrica_type::classify::is_bidi_control(c) {
+                let position = if byte == 0 { start } else { at };
+                (0, position, position)
+            } else {
+                edge(range.start + byte).unwrap_or((0, *x0, *x1))
+            };
             l.chars.push(c);
             l.xs.push(a * k);
             l.ends.push(b * k);
@@ -17074,6 +17081,33 @@ mod tests {
         assert_eq!(view.theme.zoom, reading_zoom);
         assert!(view.key_viewer(VK_ESCAPE.0 as u32, view.hwnd));
         assert!(view.preview.is_none());
+    }
+
+    #[test]
+    fn bidi_controls_have_no_ink_or_selection_width_and_survive_copying() {
+        let source = "אבג \u{2066}English 123\u{2069} דהו\u{200f}";
+        let window = ResizeView::new(source);
+        let view = &window.0;
+        let line = &view.sel_index[0];
+        for (i, &ch) in line.chars.iter().enumerate() {
+            if rubrica_type::classify::is_bidi_control(ch) {
+                assert_eq!(line.xs[i], line.ends[i], "a control occupies visible space");
+            }
+        }
+        let copy = selection_text(&view.sel_index, Selection {
+            from: Caret { line: 0, ch: 0 },
+            to: Caret { line: 0, ch: line.chars.len() },
+        });
+        assert_eq!(copy, source);
+        let runs: Vec<_> = view.ops.iter().filter_map(|op| match op {
+            Op::Runs(runs) => Some(runs.iter()),
+            _ => None,
+        }).flatten().collect();
+        assert!(runs.iter().all(|r| r.source.as_ref().is_none_or(|text|
+            !text.chars().any(rubrica_type::classify::is_bidi_control)
+        )));
+        assert!(runs.iter().any(|r| r.bidi_level % 2 == 1));
+        assert!(runs.iter().any(|r| r.bidi_level % 2 == 0));
     }
 
     /// Dense hits are the case the current one has to survive: with a dozen matches in

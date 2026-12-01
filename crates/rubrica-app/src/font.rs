@@ -17,7 +17,7 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::sync::OnceLock;
 
-use rubrica_type::classify::is_cjk_punct;
+use rubrica_type::classify::{is_bidi_control, is_cjk_punct};
 use rubrica_type::paragraph::{Measure, StyleId};
 use rubrica_type::units::Pt;
 use windows::core::{BOOL, PCWSTR, Result as WResult};
@@ -509,7 +509,10 @@ impl FontEngine {
             let level = bidi.levels[at].number();
             let script = scripts.get(unit).copied().unwrap_or_default();
             unit += c.len_utf16();
-            if let Some(last) = runs.last_mut().filter(|r| r.level == level && r.script == script) {
+            // The full text determined the resolved levels above. Keep controls
+            // out of font fallback and shaping so no font can draw a box for them.
+            if is_bidi_control(c) { continue; }
+            if let Some(last) = runs.last_mut().filter(|r| r.range.end == at && r.level == level && r.script == script) {
                 last.range.end = at + c.len_utf8();
             } else {
                 runs.push(TextRun { range: at..at + c.len_utf8(), level, script, language });

@@ -3,6 +3,12 @@
 use unicode_script::{Script, UnicodeScript};
 use unicode_width::UnicodeWidthChar;
 
+/// Directional marks, embeddings, overrides and isolates participate in bidi
+/// analysis but carry no ink of their own.
+pub fn is_bidi_control(ch: char) -> bool {
+    matches!(ch, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
 /// Typographic role of a code point, deciding which inter-node glue applies.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Role {
