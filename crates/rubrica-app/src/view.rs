@@ -2314,6 +2314,20 @@ struct TabLabel {
     box_h: f32,
 }
 
+fn shortened_tab_title<'a>(title: &str, peers: impl Iterator<Item = &'a str>, room: f32) -> String {
+    let shared = peers.filter(|peer| *peer != title)
+        .map(|peer| title.chars().zip(peer.chars()).take_while(|(a, b)| a == b).count())
+        .max().unwrap_or(0);
+    if shared < 3 {
+        return title.to_string();
+    }
+    // Lead with the distinguishing part on a narrow tab. Leave one preceding
+    // character for context when the label has room even with its close button.
+    let start = shared - usize::from(room >= 64.0);
+    let Some((at, _)) = title.char_indices().nth(start) else { return title.to_string() };
+    format!("…{}", &title[at..])
+}
+
 /// What the strip shows now that the room it has has been taken into account.
 ///
 /// One answer for the painter and the pointer both, and a pure function of the widths
@@ -10935,7 +10949,8 @@ impl View {
                 let asked = labels.iter().find(|label| label.id == *id)?.width;
                 // A half pixel of slack, so a pill laid out at exactly the room its label
                 // was measured in is not shaped a second time for nothing.
-                (room + 0.5 < asked - 2.0 * TAB_PAD_X).then_some((*id, room.round().max(0.0) as u32))
+                (room + 0.5 < asked - 2.0 * TAB_PAD_X || asked >= TAB_MAX_W - 0.5)
+                    .then_some((*id, room.round().max(0.0) as u32))
             })
             .collect();
         if self.tab_fitted.as_ref().is_some_and(|(key, _)| *key == needed) {
@@ -10946,7 +10961,8 @@ impl View {
             let title = labels
                 .iter()
                 .find(|label| label.id == *id)
-                .map(|label| label.title.clone())
+                .map(|label| shortened_tab_title(&label.title, labels.iter().filter(|other| other.id != *id)
+                    .map(|other| other.title.as_str()), *room as f32))
                 .unwrap_or_default();
             let (fitted, _, box_h) = self
                 .font
@@ -20543,6 +20559,15 @@ mod tests {
                 assert_eq!(held.pills[i].3, resting.pills[i].3, "a label that is not under the pointer was cut");
             }
         }
+    }
+
+    #[test]
+    fn narrow_tabs_keep_the_distinguishing_part_of_similar_names() {
+        let first = "无机元素一轮复习全景讲义_专题01_总结.md";
+        let second = "无机元素一轮复习全景讲义_专题02_总结.md";
+        assert!(shortened_tab_title(first, [second].into_iter(), 36.0).starts_with("…1"));
+        assert!(shortened_tab_title(second, [first].into_iter(), 36.0).starts_with("…2"));
+        assert_eq!(shortened_tab_title(first, ["Sample"].into_iter(), 36.0), first);
     }
 
     #[test]
