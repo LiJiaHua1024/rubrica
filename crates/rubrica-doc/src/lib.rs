@@ -173,6 +173,8 @@ pub struct ListInfo {
     pub depth: u8,
     /// 1-based for ordered lists; `None` for a bullet.
     pub index: Option<u64>,
+    /// Whether this item opens its list.
+    pub first: bool,
 }
 
 /// What a block's `~` and `^` marks were read as: how many of its words were raised
@@ -1419,6 +1421,7 @@ impl Builder<'_> {
                         // at the top of its range instead of coming back round.
                         depth: u8::try_from(self.lists.len()).unwrap_or(u8::MAX),
                         index: start,
+                        first: true,
                     },
                     start.unwrap_or(1),
                 ));
@@ -1435,9 +1438,11 @@ impl Builder<'_> {
                             li.index = Some(*next);
                             *next += 1;
                         }
-                        *li
+                        let info = *li;
+                        li.first = false;
+                        info
                     }
-                    None => ListInfo { ordered: false, depth: 0, index: None },
+                    None => ListInfo { ordered: false, depth: 0, index: None, first: true },
                 };
                 // Counted before the block: the item's own first block is inside the
                 // item, and its continuation blocks are indented to match it.

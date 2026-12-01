@@ -4,10 +4,9 @@
 //! someone else's font files is not on the table, and a reader that cannot render
 //! without them is more fragile than one that picks good system faces.
 //!
-//! Sans body with serif headings is the default pairing, and a deliberate one: the
-//! screen face carries long-form reading at small sizes, where a serif's fine strokes
-//! go muddy on a low-DPI panel, while the serif gives headings a change of voice rather
-//! than a change of weight alone. [`TextFace`] offers the alternatives.
+//! The default uses sans-serif faces so the Latin letters and numerals in a mixed
+//! heading read at the same weight as the surrounding text. [`TextFace`] also offers
+//! a serif pairing.
 
 use rubrica_doc::{BlockKind, InlineStyle};
 use rubrica_type::units::Pt;
@@ -122,6 +121,7 @@ pub enum ColorRole {
     Accent,
     Code,
     Faint,
+    TableRule,
     /// A block surface (the code panel), not an ink: a text colour used as a fill
     /// reads as a smudge rather than a panel.
     Surface,
@@ -268,7 +268,7 @@ impl TextFace {
     /// what a reader who never opens the menu gets, and [`Theme::set_face`] indexes
     /// these.
     pub const ALL: [TextFace; 4] = [
-        TextFace { label: "Default", body: "Segoe UI", heading: "Georgia" },
+        TextFace { label: "Default", body: "Segoe UI", heading: "Segoe UI" },
         TextFace { label: "Serif", body: "Georgia", heading: "Georgia" },
         TextFace { label: "Humanist", body: "Candara", heading: "Candara" },
         TextFace { label: "Monospace", body: "Consolas", heading: "Consolas" },
@@ -514,11 +514,11 @@ impl Default for Theme {
             base: Self::DESIGN_BASE,
             design_base: Self::DESIGN_BASE,
             tracking_em: 0.0,
-            heading_scale: [2.0, 1.6, 1.32, 1.15, 1.0, 0.92],
-            heading_leading: Leading { latin: 1.3, cjk: 1.5 },
-            body_leading: Leading { latin: 1.7, cjk: 1.95 },
-            space_before_body: 0.9,
-            space_before_heading: 1.8,
+            heading_scale: [2.0, 1.48, 1.24, 1.12, 1.0, 0.92],
+            heading_leading: Leading { latin: 1.3, cjk: 1.4 },
+            body_leading: Leading { latin: 1.65, cjk: 1.78 },
+            space_before_body: 0.72,
+            space_before_heading: 1.65,
             space_before_code: 1.0,
             max_measure_em: Measure::ALL[Measure::DESIGN].em,
             // Chinese prose conventionally indents the first line two ideographs;

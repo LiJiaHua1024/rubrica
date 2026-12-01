@@ -518,6 +518,11 @@ impl Palette {
         match role {
             ColorRole::Text | ColorRole::Code => self.text,
             ColorRole::Muted | ColorRole::Faint => self.muted,
+            ColorRole::TableRule => Rgb {
+                r: self.bg.r * 0.62 + self.muted.r * 0.38,
+                g: self.bg.g * 0.62 + self.muted.g * 0.38,
+                b: self.bg.b * 0.62 + self.muted.b * 0.38,
+            },
             ColorRole::Accent => self.accent,
             ColorRole::Surface => self.code_bg,
             ColorRole::Highlight => self.highlight,
@@ -5317,12 +5322,13 @@ impl View {
     /// and every glyph run of every frame, and a fixed list is checked in nanoseconds.
     fn ensure_brushes(&mut self) {
         let Some(rt) = self.target.clone() else { return };
-        const ROLES: [ColorRole; 24] = [
+        const ROLES: [ColorRole; 25] = [
             ColorRole::Text,
             ColorRole::Muted,
             ColorRole::Accent,
             ColorRole::Code,
             ColorRole::Faint,
+            ColorRole::TableRule,
             ColorRole::Surface,
             ColorRole::Highlight,
             ColorRole::PageSurface,
@@ -9594,6 +9600,7 @@ struct Prepared {
 /// A table cell with its styles already resolved to ids, so column sizing and
 /// word wrapping measure exactly what prose measures.
 pub struct PreparedCell {
+    base: StyleId,
     pub sources: Vec<rubrica_doc::SourceSpan>,
     pub text: String,
     pub spans: Vec<StyleSpan>,
@@ -9611,6 +9618,8 @@ pub struct PreparedTable {
 
 /// Horizontal padding inside a table cell, in ems of the body size.
 const CELL_PAD_EM: Pt = 0.6;
+/// Vertical padding on each edge of a table row.
+const CELL_ROW_PAD_EM: Pt = 0.24;
 /// The narrowest a column may be squeezed to before it is left to overflow -- a
 /// floor for a column whose own widest unbreakable word is shorter than this.
 const CELL_MIN_EM: Pt = 3.0;
@@ -13123,15 +13132,9 @@ impl View {
 
 /// Lay out a grid.
 ///
-/// Columns size to their widest cell, which is what makes a short table look
-/// deliberate rather than striped; the grid only gets squeezed when it genuinely
-/// will not fit the measure, and then it is squeezed in proportion to how far each
-/// column is above a floor of its own -- never less than the one a short word
-/// needs, and never less than the widest run of content no break cuts in any of
-/// its cells, because a column narrower than its own word leaves the solver no
-/// break to take and paints the cell's ink on the neighbour. Cell heights are
-/// measured from the wrapped result, never assumed, so a cell that wraps to four
-/// lines grows its row instead of overwriting the row below it.
+/// Short grids keep their natural width. Wrap a wider grid inside the prose
+/// measure when its columns allow it, reserving the margins for grids that really
+/// need them. All cells in a row share the same line boxes and baselines.
 fn layout_table(
     font: &mut FontEngine,
     ctx: &Ctx<'_>,
@@ -13142,21 +13145,17 @@ fn layout_table(
 ) -> Pt {
     let Out { ops, hots, sel, hyphens, wide, table_headers, table_spans, note_spans: _, math_texts, cells: boxes_out, capsules_drawn } = out;
     let Ctx { theme, styles, client_pt, k, math, wide_limit, .. } = *ctx;
-    let Blk { left: block_left, column, .. } = *blk;
-    let size = theme.base;
+    let Blk { left: block_left, column, size, .. } = *blk;
     let mut spacing = Spacing::for_size(size);
     spacing.keep_korean_words = theme.keep_korean_words;
     spacing.punctuation_compression = theme.punctuation_compression;
-    let leading = theme.body_leading.for_mixed(true);
+    let mixed = t.head.iter().chain(t.rows.iter().flatten()).any(|c| c.text.chars().any(cjk_char));
+    let leading = (blk.leading.for_mixed(mixed) - 0.2).max(1.25);
     let pad = size * CELL_PAD_EM;
+    let row_pad = size * CELL_ROW_PAD_EM;
     let cols = t.head.len().max(t.rows.iter().map(|r| r.len()).max().unwrap_or(0));
     if cols == 0 {
         return y;
-    }
-
-    /// The style a cell's text should be measured at when it carries no spans.
-    fn base_of(c: &PreparedCell) -> StyleId {
-        c.spans.first().map_or(StyleId(0), |s| s.style)
     }
 
     /// Set a cell inside `inner` points of width.
@@ -13175,10 +13174,10 @@ fn layout_table(
         // so the ink would land on the neighbour to the right. Break instead.
         opts.tight_box = true;
         opts.hanging_punctuation = 0.0;
-        typeset(&c.text, spacing, base_of(c), &c.spans, &opts, font)
+        typeset(&c.text, spacing, c.base, &c.spans, &opts, font)
     }
 
-    let inner_of = |w: Pt| (w - pad * 2.0).max(size * 1.5);
+    let inner_of = |w: Pt| (w - pad * 2.0).max(0.0);
 
     // Pass 1: natural width of each column, measured with no break opportunities.
     let mut widths = vec![0.0f32; cols];
@@ -13190,7 +13189,7 @@ fn layout_table(
             let (para, _) = typeset(
                 &c.text,
                 &spacing,
-                base_of(c),
+                c.base,
                 &c.spans,
                 &BreakOptions::new(Pt::MAX / 4.0),
                 font,
@@ -13226,22 +13225,27 @@ fn layout_table(
         measure(&mut widths, &mut fragments, r);
     }
 
-    let natural_total: Pt = widths.iter().sum();
-    let mut total = natural_total;
-    if total > column && total > wide_limit {
-        // A column's floor is its own content's, never less than the one a short
-        // word needs: a squeezed grid is still a grid of whole words.
-        let floors: Vec<Pt> = fragments
-            .iter()
-            .map(|f| (size * CELL_MIN_EM + pad * 2.0).max(*f))
+    let mut total: Pt = widths.iter().sum();
+    if total > column {
+        let floors: Vec<Pt> = widths.iter().zip(fragments)
+            .map(|(&w, fragment)| w.min((size * CELL_MIN_EM + pad * 2.0).max(fragment)))
             .collect();
-        squeeze_grid(&mut widths, &floors, column);
-        total = widths.iter().sum();
+        if floors.iter().sum::<Pt>() <= column {
+            // Give compact columns (times, labels, values) first claim on their
+            // natural width so most of the wrapping happens in the longer cells.
+            let preferred: Vec<Pt> = widths.iter().zip(&floors)
+                .map(|(&w, &floor)| floor.max(w.min(size * 12.0)))
+                .collect();
+            let floors = if preferred.iter().sum::<Pt>() <= column { &preferred } else { &floors };
+            total = squeeze_grid(&mut widths, floors, column);
+        } else if total > wide_limit {
+            total = squeeze_grid(&mut widths, &floors, column);
+        }
     }
 
     // Centre the actual grid width, including the width left by unbreakable-word
     // floors after squeezing. Keep an overflowing grid's first column reachable.
-    let left = if total > column {
+    let left = if total > column + 0.01 {
         (block_left - (total - column) * 0.5).max((size * MARGIN_EM * 0.25).min(block_left))
     } else {
         block_left
@@ -13255,39 +13259,62 @@ fn layout_table(
         // spliced in below, sorted by where they stand.
         let band_at = ops.len();
         let mut row_bands: Vec<(Pt, Pt, Pt, Pt, ColorRole)> = Vec::new();
-        // Measure every cell first: the row is as tall as its tallest cell.
-        let mut heights = vec![0.0f32; cols];
-        // How far one line of each cell steps down. Normally the body leading, but an
-        // inline object brings a box the leading was never asked about -- a fraction
-        // stands taller than the text around it -- and a cell whose step is fixed
-        // would otherwise walk that ink into the row underneath.
-        let mut step = vec![size * leading; cols];
-        // Which column reaches each line of the row first. A cell that wraps down is
-        // not starting a new row, and the separator a copy uses has to answer to the
-        // row's shape -- one tab-separated line per line the reader sees -- rather than
-        // to the order the columns happened to be painted in.
-        let mut opens: Vec<usize> = Vec::new();
-        for (i, c) in cells.iter().enumerate().take(cols) {
-            let (_, plan) = set_cell(font, c, &spacing, inner_of(widths[i]));
-            let n = plan.lines.len();
-            step[i] = (size * leading).max(
-                c.spans
-                    .iter()
-                    .filter_map(|s| styles[s.style.0 as usize].object)
-                    .map(|o| o.ascent + o.descent)
-                    .fold(0.0f32, f32::max),
-            );
-            heights[i] = n.max(1) as Pt * step[i];
-            for j in 0..n {
-                if j >= opens.len() {
-                    opens.push(i);
+        // Measure each visual line across all cells. A tall formula or a different
+        // script changes the common baseline without shifting just one column.
+        let mut metrics: Vec<(Pt, Pt, usize)> = Vec::new();
+        let layouts: Vec<_> = cells.iter().zip(&widths).enumerate().map(|(i, (cell, &width))| {
+            let _paragraph = font.begin_paragraph(&cell.text);
+            let (para, plan) = set_cell(font, cell, &spacing, inner_of(width));
+            for (j, line) in plan.lines.iter().enumerate() {
+                if j == metrics.len() {
+                    metrics.push((0.0, 0.0, i));
+                }
+                let (ascent, descent, _) = &mut metrics[j];
+                let nodes = para.items[line.items.clone()].iter().filter_map(|it| match *it {
+                    Item::Box { node } => Some(node),
+                    _ => None,
+                });
+                for id in nodes.chain(line.hyphen) {
+                    let node = para.node(id);
+                    let hyphen = line.hyphen == Some(id);
+                    if hyphen && node.advance == 0.0 {
+                        continue;
+                    }
+                    let st = &styles[node.style.0 as usize];
+                    if let Some(object) = st.object {
+                        *ascent = ascent.max(object.ascent);
+                        *descent = descent.max(object.descent);
+                    } else {
+                        let (text, range) = if hyphen {
+                            (HYPHEN, HYPHEN_RANGE)
+                        } else {
+                            (cell.text.as_str(), node.text.clone())
+                        };
+                        for run in font.shape_runs(text, range, &st.face, st.size, st.tracking) {
+                            *ascent = ascent.max(run.ascent + st.raise);
+                            *descent = descent.max(run.descent - st.raise);
+                        }
+                    }
                 }
             }
+            (para, plan)
+        }).collect();
+        if metrics.is_empty() {
+            metrics.push((0.0, 0.0, 0));
         }
-        let row_h = heights.iter().copied().fold(pad, f32::max) + pad;
+        let mut next_top = top + row_pad;
+        let lines: Vec<_> = metrics.into_iter().map(|(ascent, descent, first_col)| {
+            let natural = ascent + descent;
+            let height = (size * leading).max(natural * 1.02);
+            let baseline = next_top + (height - natural) * 0.5 + ascent;
+            let line = (next_top, baseline, height, first_col);
+            next_top += height;
+            line
+        }).collect();
+        let row_h = next_top - top + row_pad;
 
         let mut x = left;
-        for (i, c) in cells.iter().enumerate().take(cols) {
+        for (i, (c, (para, plan))) in cells.iter().zip(&layouts).enumerate() {
             let inner = inner_of(widths[i]);
             // The cell as a spreadsheet reads it: the whole of its column by the whole of
             // its row, not the ink's own extent, so a click in the empty half of a short
@@ -13304,16 +13331,15 @@ fn layout_table(
                 h: row_h * k,
                 text: crate::cells::copy_text(&c.text, &c.objects),
             });
-            let (para, plan) = set_cell(font, c, &spacing, inner);
+            let _paragraph = font.begin_paragraph(&c.text);
             // A cell is its own piece of text to copy: two of them that sit side by
             // side are columns, so the one on the right is a tab away from the last.
             let mut consumed = 0usize;
-            let mut lines_out = 0usize;
-            let mut ly = top + pad * 0.5;
             let bidi = rubrica_type::BidiInfo::new(&c.text, None);
             let placer = rubrica_type::LinePlacer::new(&bidi);
-            for line in &plan.lines {
-                let placed = placer.place_line(&para, line);
+            for (j, line) in plan.lines.iter().enumerate() {
+                let (ly, baseline, line_h, first_col) = lines[j];
+                let placed = placer.place_line(para, line);
                 if line.hyphen.is_some() {
                     hyphens.breaks += 1;
                 }
@@ -13325,7 +13351,6 @@ fn layout_table(
                     Align::Right => (inner - w).max(0.0),
                 } - start;
                 let mut runs: Vec<PaintRun> = Vec::new();
-                let mut ascent = 0.0f32;
                 let mut segs: Vec<(std::ops::Range<usize>, Pt, Pt)> = Vec::new();
                 let mut marks: Vec<(usize, Pt, Pt)> = Vec::new();
                 let mut hit: Vec<Vec<(Pt, Pt)>> = vec![Vec::new(); c.actions.len()];
@@ -13376,7 +13401,6 @@ fn layout_table(
                         // is why a cell with a formula in it used to hold exactly that
                         // formula's width of nothing: the cell loop shaped text and only
                         // text, so the ink had nowhere to come from.
-                        ascent = ascent.max(o.ascent);
                         match &st.source {
                             Some(ObjectSource::Image(file)) => {
                                 pics.push((file.clone(), at * k, o.advance * k, o.ascent, o.descent));
@@ -13442,8 +13466,6 @@ fn layout_table(
                         if !hyphen {
                             mark_run(&c.text, &r, drawn, &mut marks);
                         }
-                        // A citation inside a cell is raised like one inside prose.
-                        ascent = ascent.max(r.ascent + st.raise);
                         let Some(face) = font.font_face(r.face) else { continue };
                         let width = r.width();
                         if st.strike && width > 0.0 {
@@ -13542,21 +13564,21 @@ fn layout_table(
                 // the smaller of the two where one span wears both marks.
                 **capsules_drawn += capsules.len();
                 row_bands.extend(capsules.drain(..).map(|(x, top, w, h, color)| {
-                    (x * k, (ly + ascent + top) * k, w * k, h * k, color)
+                    (x * k, (baseline + top) * k, w * k, h * k, color)
                 }));
                 row_bands.extend(bands.drain(..).map(|(x, top, w, h, color)| {
-                    (x * k, (ly + ascent + top) * k, w * k, h * k, color)
+                    (x * k, (baseline + top) * k, w * k, h * k, color)
                 }));
-                seat(&mut runs, ly + ascent, k);
+                seat(&mut runs, baseline, k);
                 for mut text in line_math_texts.drain(..) {
-                    text.y = ly + ascent;
+                    text.y = baseline;
                     math_texts.push(text);
                 }
                 for (file, px, w, a, d) in pics.drain(..) {
                     ops.push(Op::Image {
                         path: file,
                         x: px,
-                        y: (ly + ascent - a) * k,
+                        y: (baseline - a) * k,
                         w,
                         h: (a + d) * k,
                     });
@@ -13567,19 +13589,19 @@ fn layout_table(
                 for (bx, top, w, h, color) in bars {
                     ops.push(Op::Rect {
                         x: bx * k,
-                        y: (ly + ascent + top) * k,
+                        y: (baseline + top) * k,
                         w: w * k,
                         h: h * k,
                         color,
                     });
                 }
-                emit_hots(hots, &c.actions, &hit, ctx, ly, step[i]);
+                emit_hots(hots, &c.actions, &hit, ctx, ly, line_h);
                 marks.sort_unstable_by_key(|m| m.0);
-                let join = if opens[lines_out] == i {
+                let join = if first_col == i {
                     // The first cell of a line the row has reached: a new line of the
                     // grid. The header's own first line is a paragraph away from
                     // whatever precedes the table.
-                    if head && lines_out == 0 {
+                    if head && j == 0 {
                         Join::Blank
                     } else {
                         Join::Newline
@@ -13588,11 +13610,10 @@ fn layout_table(
                     // Another cell on the same line: a column away from the last.
                     Join::Tab
                 };
-                lines_out += 1;
                 let start = consumed;
                 if let Some(mut l) = mark_line(
                     &c.text,
-                    Band { top: ly, h: step[i], k, join },
+                    Band { top: ly, h: line_h, k, join },
                     &segs,
                     &marks,
                     &mut consumed,
@@ -13601,7 +13622,6 @@ fn layout_table(
                     source_line(&mut l, &c.text, start, &c.sources, 0);
                     sel.push(l);
                 }
-                ly += step[i];
             }
             x += widths[i];
         }
@@ -13641,7 +13661,7 @@ fn layout_table(
         x1: (left + grid_w) * k,
         y1: grid_top * k,
         thickness: if booktabs { rule * k } else { rule * 0.6 * k },
-        color: if booktabs { ColorRole::Muted } else { ColorRole::Faint },
+        color: if booktabs { ColorRole::Muted } else { ColorRole::TableRule },
     });
 
     let head_h = paint_row(&t.head, y, true, 0, ops, hots, sel, boxes_out);
@@ -13686,7 +13706,7 @@ fn layout_table(
                 x1: edge * k,
                 y1: y * k,
                 thickness: rule * 0.6 * k,
-                color: ColorRole::Faint,
+                color: ColorRole::TableRule,
             });
         }
     }
@@ -13707,7 +13727,7 @@ fn layout_table(
                 x1: (left + grid_w) * k,
                 y1: y * k,
                 thickness: rule * 0.6 * k,
-                color: ColorRole::Faint,
+                color: ColorRole::TableRule,
             });
         }
     }
@@ -13792,7 +13812,7 @@ fn layout_table(
         header: header_index,
         left: left * k,
         right: (left + grid_w) * k,
-        cut: if booktabs { (rule * k, ColorRole::Muted) } else { (rule * 0.6 * k, ColorRole::Faint) },
+        cut: if booktabs { (rule * k, ColorRole::Muted) } else { (rule * 0.6 * k, ColorRole::TableRule) },
     });
     y
 }
@@ -14185,11 +14205,13 @@ fn prepare_block(
         }
     }
     let table = b.table.as_ref().map(|t| {
-        let mut prep = |cells: &[rubrica_doc::Cell]| -> Vec<PreparedCell> {
+        let mut prep = |cells: &[rubrica_doc::Cell], row_style: InlineStyle| -> Vec<PreparedCell> {
+            let cell_base = intern(styles, &theme.fonts.fallback, r(b.kind, row_style));
             cells
                 .iter()
                 .enumerate()
                 .map(|(i, c)| PreparedCell {
+                    base: cell_base,
                     sources: c.sources.clone(),
                     text: c.text.clone(),
                     spans: c
@@ -14210,15 +14232,15 @@ fn prepare_block(
                             let id = if style.contains(InlineStyle::OBJECT) {
                                 match c.objects.iter().find(|o| o.range == sp.range) {
                                     Some(obj) => {
-                                        let prose = styles[base.0 as usize].clone();
+                                        let prose = styles[cell_base.0 as usize].clone();
                                         objects
                                             .intern(font, styles, theme, obj, column, prose)
-                                            .unwrap_or(base)
+                                            .unwrap_or(cell_base)
                                     }
-                                    None => base,
+                                    None => cell_base,
                                 }
                             } else {
-                                intern(styles, &theme.fonts.fallback, r(b.kind, style))
+                                intern(styles, &theme.fonts.fallback, r(b.kind, style | row_style))
                             };
                             StyleSpan { range: sp.range.clone(), style: id }
                         })
@@ -14229,7 +14251,10 @@ fn prepare_block(
                 })
                 .collect()
         };
-        PreparedTable { head: prep(&t.head), rows: t.rows.iter().map(|r| prep(r)).collect() }
+        PreparedTable {
+            head: prep(&t.head, InlineStyle::STRONG),
+            rows: t.rows.iter().map(|r| prep(r, InlineStyle::EMPTY)).collect(),
+        }
     });
     // A fence this build can draw is measured here, once per source and face, the way
     // objects are: the diagram's own layout is the expensive half of showing one, and
@@ -15787,7 +15812,7 @@ pub fn build_in_chunks(
             m
         });
     let mut y = theme.base * 2.0;
-    let mut first = true;
+    let mut previous: Option<&Block> = None;
 
     // The one value a block cannot answer for itself, asked before any block is
     // prepared. Everything else a block needs it can intern for itself, which is what
@@ -15956,8 +15981,22 @@ pub fn build_in_chunks(
             let (hyphens, hyphen_width) =
                 hyphenation_for(&p.text, &styles, p.base, hyphenator, font, b.kind == BlockKind::Code);
             let size = theme.body_size(b.kind);
-            y += theme.space_before(b.kind, first);
-            first = false;
+            let gap = theme.space_before(b.kind, previous.is_none());
+            y += match previous {
+                Some(prev) if b.kind == BlockKind::Paragraph && b.quote_depth == prev.quote_depth => {
+                    if b.list.is_some_and(|item| !item.first)
+                        && prev.kind == BlockKind::Paragraph && prev.item_depth.is_some()
+                    {
+                        gap * 0.42
+                    } else if matches!(prev.kind, BlockKind::Heading(_)) && b.item_depth == prev.item_depth {
+                        gap * 0.55
+                    } else {
+                        gap
+                    }
+                }
+                _ => gap,
+            };
+            previous = Some(b);
             // Where a fragment link naming this heading has to land. Pushed here, at the top
             // of the block rather than after it, because the line a reader asks to be taken
             // to is the one their eye goes to first.
@@ -19174,6 +19213,56 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_study_table_wraps_notes_inside_the_prose_measure_and_aligns_each_row() {
+        let mut font = FontEngine::new().expect("DirectWrite");
+        let doc = Document::parse(
+            "| 时间 | 内容 |\n| --- | --- |\n\
+             | 10:10–10:50 自主练习 | 先复习昨天的内容，再用一套短题检查每道题的解法，写下自己还需要复习的知识点与常见错误。 |\n\
+             | 14:00 | 公式 $\\frac{1}{\\frac{2}{3}}$ 后继续读中文。 |\n",
+        );
+        let mut math = MathStore::new();
+        let mut diagrams = DiagramStore::new();
+        let mut objects = Objects::new(None, None, &mut math, &mut diagrams);
+        let page = build_ops(&mut font, &Theme::default(), &doc, 1800.0, 96.0, &mut objects, None);
+        let table = &page.table_spans[0];
+        assert!((table.left - page.left * scale_of(96.0)).abs() < 0.01);
+        assert!((table.right - table.left - page.column * scale_of(96.0)).abs() < 0.01);
+        assert!(page.wide_regions.is_empty());
+
+        let selected_text = |line: &SelLine| line.chars.iter().collect::<String>();
+        let time = page.sel.iter().find(|l| selected_text(l) == "10:10–10:50 自主练习").unwrap();
+        let notes = page.sel.iter().find(|l| selected_text(l).starts_with("先复习")).unwrap();
+        let wrapped = page.sel.iter().find(|l| l.y > notes.y && l.y < time.y + page.cells[2].h).unwrap();
+        assert_eq!((time.y, time.h), (notes.y, notes.h));
+        assert_eq!(wrapped.xs[0], notes.xs[0]);
+
+        let baseline = |start: &str| {
+            page.ops.iter().filter_map(|op| match op {
+                Op::Runs(runs) => runs.iter().find(|r| r.source.as_deref().is_some_and(|s| s.starts_with(start))),
+                _ => None,
+            }).next().unwrap().baseline
+        };
+        assert_eq!(baseline("14:00"), baseline("公"));
+        let formula_time = page.sel.iter().find(|l| selected_text(l) == "14:00").unwrap();
+        assert!(formula_time.h > time.h, "the fraction needs vertical room");
+    }
+
+    #[test]
+    fn sibling_list_items_use_less_space_than_separate_lists_and_paragraphs() {
+        let mut font = FontEngine::new().expect("DirectWrite");
+        let doc = Document::parse("## 复习\n\n先看笔记。\n\n- 练习一\n\n- 练习二\n\n+ 下一组\n\n回顾笔记。\n");
+        let mut math = MathStore::new();
+        let mut diagrams = DiagramStore::new();
+        let mut objects = Objects::new(None, None, &mut math, &mut diagrams);
+        let page = build_ops(&mut font, &Theme::default(), &doc, 900.0, 96.0, &mut objects, None);
+        assert_eq!(page.sel.len(), 6);
+        let gap = |index: usize| page.sel[index].y - page.sel[index - 1].y - page.sel[index - 1].h;
+        assert!(gap(3) < gap(2), "sibling items should read as one group");
+        assert!((gap(4) - gap(2)).abs() < 0.01, "a new list keeps the block gap");
+        assert!(gap(1) < gap(5), "the heading stays close to the text it introduces");
+    }
+
     /// A region exists for one reason: ink past the window's right edge. A grid
     /// the window holds whole -- squeezed back onto the page, or absorbed by the
     /// margins -- owns none: panning it would only slide a fully visible table
@@ -19789,7 +19878,7 @@ mod tests {
         let (g, b) = (&grid.table_spans[0], &book.table_spans[0]);
         assert!(g.left < g.right, "the span has no width to close");
         assert_eq!((g.y, g.height, g.left, g.right), (b.y, b.height, b.left, b.right));
-        assert_eq!(g.cut.1, ColorRole::Faint, "the grid closes with its own hairline");
+        assert_eq!(g.cut.1, ColorRole::TableRule, "the grid closes with its own hairline");
         assert_eq!(b.cut.1, ColorRole::Muted, "booktabs closes with its heavier rule");
         assert!(b.cut.0 > g.cut.0, "booktabs' closing rule is not heavier than the grid's");
     }
