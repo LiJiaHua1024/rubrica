@@ -679,8 +679,7 @@ impl Theme {
                 self.base * self.heading_scale[i]
             }
             BlockKind::Code => self.base * 0.92,
-            // A term and its definition are the page's own prose at the page's own
-            // size: what makes them a list is where they stand, not how heavy they are.
+            // A term and its definition use the body's size and line height.
             BlockKind::Paragraph | BlockKind::Rule | BlockKind::Table | BlockKind::Term | BlockKind::Definition => {
                 self.base
             }
@@ -762,7 +761,8 @@ impl Theme {
             BlockKind::Heading(_) => 700,
             BlockKind::Rule => 400,
             BlockKind::Code => 400,
-            BlockKind::Paragraph | BlockKind::Table | BlockKind::Term | BlockKind::Definition => 400,
+            BlockKind::Term => 600,
+            BlockKind::Paragraph | BlockKind::Table | BlockKind::Definition => 400,
         };
         if inline.contains(InlineStyle::STRONG) {
             weight = weight.max(700);
@@ -855,6 +855,15 @@ mod tests {
                 > t.space_before(BlockKind::Heading(level + 1), false));
         }
         assert!(t.resolve(BlockKind::Heading(6), InlineStyle::EMPTY).size >= body.size);
+    }
+
+    #[test]
+    fn definition_terms_stand_out_at_the_body_size() {
+        let theme = Theme::default();
+        let term = theme.resolve(BlockKind::Term, InlineStyle::EMPTY);
+        let definition = theme.resolve(BlockKind::Definition, InlineStyle::EMPTY);
+        assert_eq!(term.size, definition.size);
+        assert!(term.weight > definition.weight);
     }
 
     #[test]
