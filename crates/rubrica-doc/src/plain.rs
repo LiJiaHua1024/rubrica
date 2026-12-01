@@ -310,6 +310,11 @@ fn parse_range(
             }
             blocks.push(block);
         } else {
+            // A full-width first-line indent marks a paragraph in many Chinese
+            // TXT books even when other paragraphs are separated by blank lines.
+            if matches!(options.paragraphs, ParagraphRule::Auto) && line.starts_with('\u{3000}') {
+                flush(&mut paragraph, &mut sources, &mut blocks);
+            }
             if !paragraph.is_empty() {
                 // The classification the rest of the app uses, so that the two agree
                 // on what a CJK character is: a reader told by the status bar that a
@@ -345,6 +350,14 @@ pub fn parse(source: &str, options: TextOptions) -> Document {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn automatic_paragraphs_keep_indented_lines_separate() {
+        let doc = parse("章节说明\n\n　　第一段。\n　　第二段。\n这一行继续第二段。\n", TextOptions::default());
+        assert_eq!(doc.blocks.len(), 3);
+        assert_eq!(doc.blocks[1].text, "　　第一段。");
+        assert_eq!(doc.blocks[2].text, "　　第二段。这一行继续第二段。");
+    }
 
     #[test]
     fn txt_markers_are_literal_and_chapters_have_byte_ranges() {

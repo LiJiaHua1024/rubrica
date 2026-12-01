@@ -10256,7 +10256,9 @@ fn layout_block(
     opts.tight_box = b.kind == BlockKind::Code;
     opts.hanging_punctuation = theme.hanging_punctuation_em * size;
     let indent_room = (column - size).max(0.0);
-    opts.par_indent = if b.kind == BlockKind::Paragraph && hang == 0.0 && size == theme.base {
+    opts.par_indent = if b.kind == BlockKind::Paragraph && hang == 0.0 && size == theme.base
+        && !b.text.starts_with('\u{3000}')
+    {
         (theme.first_line_indent_em * size).min(indent_room)
     } else { 0.0 };
     // Every line but the first stands back by the marker's own width, so the marker
@@ -19616,6 +19618,20 @@ mod tests {
         }).collect();
         assert_eq!(starts.len(), 2);
         assert!((starts[0] - starts[1]).abs() < 0.1 && starts[0] > page.left * scale_of(96.0));
+    }
+
+    #[test]
+    fn a_book_indent_does_not_duplicate_the_authors_full_width_spaces() {
+        let doc = Document::parse("　　第一段正文。\n");
+        let mut font = FontEngine::new().expect("DirectWrite");
+        let mut math = MathStore::new();
+        let mut diagrams = DiagramStore::new();
+        let mut objects = Objects::new(None, None, &mut math, &mut diagrams);
+        let theme = Theme { first_line_indent_em: 2.0, ..Theme::default() };
+        let page = build_ops(&mut font, &theme, &doc, 800.0, 96.0, &mut objects, None);
+        let line = &page.sel[0];
+        let first = line.chars.iter().position(|&c| c == '第').unwrap();
+        assert!((line.xs[first] - (page.left + theme.base * 2.0) * scale_of(96.0)).abs() < 0.1);
     }
 
     #[test]
