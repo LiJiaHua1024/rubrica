@@ -731,8 +731,8 @@ fn hang_indent_narrows_every_line_but_the_markers_own() {
     }
     // A target is a promise the solver has to keep: every hung line that is not the
     // ragged last one has to be justified out to its own, narrower measure.
-    for i in 1..plan.lines.len() - 1 {
-        let w = line_width(&place(&para, &plan.lines[i]));
+    for (i, line) in plan.lines.iter().enumerate().take(plan.lines.len() - 1).skip(1) {
+        let w = line_width(&place(&para, line));
         assert!(
             (w - (column - hang)).abs() < 0.5,
             "line {i} flushed to {w:.3} instead of {}",
