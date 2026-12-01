@@ -14952,6 +14952,15 @@ pub(crate) fn page_bands(sel: &[SelLine], ops: &[Op]) -> Vec<(Pt, Pt)> {
     if bands.len() != sel.len() {
         bands.sort_by(|a, b| a.0.total_cmp(&b.0));
     }
+    // Several cells can draw text at the same height. Paginate the visual line
+    // once, including the deepest cell on it, so an overlap always moves down.
+    bands.dedup_by(|next, previous| {
+        if (next.0 - previous.0).abs() >= 0.01 {
+            return false;
+        }
+        previous.1 = previous.1.max(next.1);
+        true
+    });
     bands
 }
 
@@ -15058,7 +15067,14 @@ fn page_stops(bands: &[(Pt, Pt)], anchors: &[Pt], height: Pt, page_height: Pt, s
             }
             continue;
         }
-        stops.push(PageStop { top, first, last, foot: bottom_of(last - 1) });
+        let foot = bottom_of(last - 1);
+        if let Some(slice) = stops.last_mut().filter(|slice| slice.top == top) {
+            // Lines after a tall item can share its last slice.
+            slice.last = last;
+            slice.foot = foot;
+        } else {
+            stops.push(PageStop { top, first, last, foot });
+        }
         if last >= bands.len() {
             break;
         }
@@ -17496,6 +17512,20 @@ mod tests {
         for pair in pages.windows(2) {
             assert_eq!(pair[0].last - pair[1].first, 1, "a press must bring a line on");
         }
+    }
+
+    #[test]
+    fn short_pages_advance_past_cells_that_share_a_baseline() {
+        let lines: Vec<_> = (0..12).flat_map(|row| (0..5).map(move |col| {
+            let mut line = sel_line("cell", row as f32 * 55.0, Join::None);
+            line.h = if row == 0 { 90.0 } else { 30.0 + col as f32 };
+            line
+        })).collect();
+        let bands = page_bands(&lines, &[]);
+        assert_eq!(bands.len(), 12);
+        let pages = reader_pages(&bands, &[], &[], 660.0, 60.0, 1.0);
+        assert!(pages.windows(2).all(|pair| pair[0].top < pair[1].top));
+        assert_eq!(pages.last().unwrap().last, bands.len());
     }
 
     /// A page turn in continuous scroll -- the mode every reader starts in -- lands
