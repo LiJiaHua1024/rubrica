@@ -766,6 +766,7 @@ struct AppStyle {
 #[derive(Clone, Debug, PartialEq)]
 enum ObjectSource {
     Image(PathBuf),
+    ImageAlt { text: String, runs: Vec<GlyphRun> },
     /// Index into the formula cache, which holds the pieces already shaped: a
     /// formula is typeset while the line's measure is worked out, and painting it
     /// must not run the layout a second time.
@@ -9799,6 +9800,13 @@ pub(crate) fn paint_run(
     })
 }
 
+fn paint_image_alt(font: &FontEngine, text: &str, runs: &[GlyphRun], mut x: Pt, k: f32, out: &mut Vec<PaintRun>) {
+    for run in runs {
+        out.extend(paint_run(font, run, x, 0.0, k, ColorRole::Muted, Some(text)));
+        x += run.width();
+    }
+}
+
 /// Seat a line's runs on its baseline, in device pixels: each run's own lift comes
 /// off the line it belongs to, so a raised mark leaves the baseline of its word
 /// rather than standing on it.
@@ -10486,6 +10494,9 @@ fn layout_block(
                             o.descent,
                         ));
                         line_wide = Some((WideKind::Image(file.clone()), line_left + slot.x, o.advance, column.min(o.advance)));
+                    }
+                    Some(ObjectSource::ImageAlt { text, runs: alt }) => {
+                        paint_image_alt(font, text, alt, line_left + slot.x, k, &mut runs);
                     }
                     Some(ObjectSource::Math(index)) => {
                         // The region carries the key rather than the store index: the
@@ -13641,6 +13652,9 @@ fn layout_table(
                             Some(ObjectSource::Image(file)) => {
                                 pics.push((file.clone(), at * k, o.advance * k, o.ascent, o.descent));
                             }
+                            Some(ObjectSource::ImageAlt { text, runs: alt }) => {
+                                paint_image_alt(font, text, alt, at, k, &mut runs);
+                            }
                             Some(ObjectSource::Math(index)) => {
                                 if let Some(entry) = math.get(*index) {
                                     for (r, dx, dy) in &entry.parts {
@@ -14207,21 +14221,22 @@ impl<'a> Objects<'a> {
     ) -> Option<StyleId> {
         let (size, color) = (prose.size, prose.color);
         match &obj.kind {
-            rubrica_doc::ObjectKind::Image { src, zoom, .. } => {
-                // A missing store means COM or WIC could not be started, which is a
-                // different failure from one bad file and has to be reported as such
-                // rather than passed off as prose.
-                let Some(store) = self.images else {
-                    eprintln!("figures disabled: no image decoder");
-                    return None;
-                };
+            rubrica_doc::ObjectKind::Image { src, alt, zoom, .. } => {
                 let path = ImageStore::resolve(self.base_dir, src);
-                let Some((w, h)) = store.fit_zoomed(&path, column, *zoom) else {
-                    // A missing figure keeps measuring nothing, and is reported once.
-                    // Swapping in the alt text here would shift every later span
-                    // offset, since the block's text and ranges were built already.
-                    eprintln!("image not rendered: {}", path.display());
-                    return None;
+                let Some((w, h)) = self.images.and_then(|store| store.fit_zoomed(&path, column, *zoom)) else {
+                    let label = if alt.trim().is_empty() {
+                        let name = src.rsplit(['/', '\\']).find(|part| !part.is_empty()).unwrap_or("…");
+                        format!("[{name}]")
+                    } else {
+                        alt.split_whitespace().collect::<Vec<_>>().join(" ")
+                    };
+                    let (text, runs) = fit_image_alt(font, label, &prose, column);
+                    let box_ = ObjectBox {
+                        advance: runs.iter().map(GlyphRun::width).sum(),
+                        ascent: runs.iter().map(|r| r.ascent).fold(0.0, Pt::max),
+                        descent: runs.iter().map(|r| r.descent).fold(0.0, Pt::max),
+                    };
+                    return Some(intern_object(styles, ObjectSource::ImageAlt { text, runs }, ColorRole::Muted, box_));
                 };
                 // Sit the figure on the baseline with a small descent so it does not
                 // ride above the text.
@@ -14248,6 +14263,31 @@ impl<'a> Objects<'a> {
             }
         }
     }
+}
+
+/// Shape a missing figure's label within one object slot. The document's original
+/// object stays in the text and selection indexes.
+fn fit_image_alt(font: &FontEngine, label: String, style: &AppStyle, width: Pt) -> (String, Vec<GlyphRun>) {
+    let shape = |text: &str| font.shape_runs(text, 0..text.len(), &style.face, style.size, style.tracking);
+    let runs = shape(&label);
+    if runs.iter().map(GlyphRun::width).sum::<Pt>() <= width {
+        return (label, runs);
+    }
+    let ends: Vec<_> = label.char_indices().map(|(i, _)| i).collect();
+    let (mut left, mut right) = (0, ends.len());
+    let mut fitted = ("…".to_owned(), shape("…"));
+    while left < right {
+        let mid = left + (right - left) / 2;
+        let candidate = format!("{}…", label[..ends[mid]].trim_end());
+        let runs = shape(&candidate);
+        if runs.iter().map(GlyphRun::width).sum::<Pt>() <= width {
+            fitted = (candidate, runs);
+            left = mid + 1;
+        } else {
+            right = mid;
+        }
+    }
+    fitted
 }
 
 /// How one block is set: what leads it, and the size override when its own kind
@@ -16935,6 +16975,27 @@ mod tests {
             )));
         }
         assert_eq!(view.ops.iter().filter(|op| matches!(op, Op::Rect { color: ColorRole::Accent, .. })).count(), 2);
+    }
+
+    #[test]
+    fn missing_images_draw_alternative_text_and_keep_the_original_copy_source() {
+        let window = ResizeView::new(
+            "![Reading plan](rubrica-missing-001.png)\n\n\
+            <img src=\"rubrica-missing-002.png\" alt=\"Physics graph\">\n\n\
+            | Figure |\n| --- |\n| ![Cell diagram](rubrica-missing-003.png) |\n",
+        );
+        let view = &window.0;
+        let labels: Vec<_> = view.ops.iter().filter_map(|op| match op {
+            Op::Runs(runs) => Some(runs.iter().filter_map(|r| r.source.as_deref()).collect::<String>()),
+            _ => None,
+        }).collect();
+        for label in ["Reading plan", "Physics graph", "Cell diagram"] {
+            assert!(labels.iter().any(|line| line.contains(label)), "missing alt text: {label}");
+        }
+        assert!(view.sel_index.iter().flat_map(|l| &l.copies).any(|(_, text)|
+            text == "![Reading plan](rubrica-missing-001.png)"
+        ));
+        assert!(!view.ops.iter().any(|op| matches!(op, Op::Image { .. })));
     }
 
     /// Dense hits are the case the current one has to survive: with a dozen matches in
