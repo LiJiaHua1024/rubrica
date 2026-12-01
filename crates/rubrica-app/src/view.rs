@@ -14275,13 +14275,13 @@ fn reaches(actions: &[Action], range: &std::ops::Range<usize>) -> bool {
 /// charges a break's width, so a zero width is also what tells the painter to leave the
 /// line end alone.
 fn hyphenation_for(
-    text: &str,
+    block: &Prepared,
     styles: &[AppStyle],
-    base: usize,
     hyphenator: Option<&Hyphenator>,
     font: &mut FontEngine,
     code: bool,
 ) -> (Vec<usize>, Pt) {
+    let text = &block.text;
     if code {
         let points: Vec<usize> = text
             .char_indices()
@@ -14294,11 +14294,18 @@ fn hyphenation_for(
             .collect();
         return (points, 0.0);
     }
-    let points: Vec<usize> = hyphenator.map(|h| h.points(text)).filter(|v| !v.is_empty()).unwrap_or_default();
+    let mut points = hyphenator.map(|h| h.points(text)).unwrap_or_default();
+    let default = StyleId(block.base as u16);
+    points.retain(|&at| {
+        [at - 1, at].iter().all(|&byte| {
+            let style = StyleSpan::resolve(&block.spans, byte, default);
+            styles[style.0 as usize].color != ColorRole::Code
+        })
+    });
     let width = if points.is_empty() {
         0.0
     } else {
-        let st = &styles[base];
+        let st = &styles[block.base];
         font.shape_runs(HYPHEN, HYPHEN_RANGE, &st.face, st.size, st.tracking)
             .iter()
             .map(|r| r.width())
@@ -15957,7 +15964,7 @@ pub fn build_in_chunks(
             // Offsets are computed against the block's own text, which already carries
             // the list marker, so they need no shifting.
             let (hyphens, hyphen_width) =
-                hyphenation_for(&p.text, &styles, p.base, hyphenator, font, b.kind == BlockKind::Code);
+                hyphenation_for(p, &styles, hyphenator, font, b.kind == BlockKind::Code);
             let size = theme.body_size(b.kind);
             let gap = theme.space_before(b.kind, previous.is_none());
             y += match previous {
@@ -16092,7 +16099,7 @@ pub fn build_in_chunks(
                     y += theme.note_space(false);
                 }
                 let (hyphens, hyphen_width) =
-                    hyphenation_for(&p.text, &styles, p.base, hyphenator, font, nb.kind == BlockKind::Code);
+                    hyphenation_for(&p, &styles, hyphenator, font, nb.kind == BlockKind::Code);
                 let size = theme.note_body_size(nb.kind);
                 y = layout_block(
                     font,
@@ -19251,6 +19258,21 @@ mod tests {
         let starts: Vec<_> = page.sel.iter().map(|l| l.xs[l.chars.iter().position(|c| !c.is_whitespace()).unwrap()]).collect();
         assert!(starts[0] < starts[1] && starts[1] < starts[2], "indent starts: {starts:?}");
         assert!(((starts[1] - starts[0]) - (starts[2] - starts[1])).abs() < 0.01);
+    }
+
+    #[test]
+    fn inline_code_wraps_without_english_dictionary_hyphens() {
+        let doc = Document::parse("参数 `kinematicConstraintCorrectionDataForFinalProblemSet` 需要完整显示。\n");
+        let mut font = FontEngine::new().expect("DirectWrite");
+        let mut math = MathStore::new();
+        let mut diagrams = DiagramStore::new();
+        let mut objects = Objects::new(None, None, &mut math, &mut diagrams);
+        let dictionary = Hyphenator::english().expect("embedded dictionary");
+        let page = build_ops(&mut font, &Theme::default(), &doc, 400.0, 96.0, &mut objects, Some(&dictionary));
+        assert!(page.sel.len() > 1);
+        assert_eq!(page.hyphens.marks, 0);
+        let right = (page.left + page.column) * scale_of(96.0);
+        assert!(page.sel.iter().flat_map(|l| &l.ends).all(|&x| x <= right + 0.1));
     }
 
     #[test]
