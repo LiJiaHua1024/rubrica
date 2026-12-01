@@ -514,7 +514,7 @@ impl Default for Theme {
             base: Self::DESIGN_BASE,
             design_base: Self::DESIGN_BASE,
             tracking_em: 0.0,
-            heading_scale: [2.0, 1.48, 1.24, 1.12, 1.0, 0.92],
+            heading_scale: [2.0, 1.48, 1.26, 1.18, 1.12, 1.075],
             heading_leading: Leading { latin: 1.3, cjk: 1.4 },
             body_leading: Leading { latin: 1.65, cjk: 1.78 },
             space_before_body: 0.72,
@@ -820,7 +820,10 @@ impl Theme {
             return self.base * 0.6;
         }
         let lines = match kind {
-            BlockKind::Heading(_) => self.space_before_heading,
+            BlockKind::Heading(level) => {
+                let scale = [1.08, 1.0, 0.82, 0.65, 0.52, 0.44];
+                self.space_before_heading * scale[usize::from(level).clamp(1, 6) - 1]
+            }
             BlockKind::Code => self.space_before_code,
             BlockKind::Rule => 1.4,
             BlockKind::Paragraph => self.space_before_body,
@@ -847,6 +850,11 @@ mod tests {
         assert_eq!(h1.weight, 700);
         assert_eq!(body.weight, 400);
         assert!(t.body_size(BlockKind::Heading(1)) > t.body_size(BlockKind::Heading(6)));
+        for level in 1..6 {
+            assert!(t.space_before(BlockKind::Heading(level), false)
+                > t.space_before(BlockKind::Heading(level + 1), false));
+        }
+        assert!(t.resolve(BlockKind::Heading(6), InlineStyle::EMPTY).size >= body.size);
     }
 
     #[test]
