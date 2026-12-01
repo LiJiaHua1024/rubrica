@@ -9894,6 +9894,20 @@ fn merge_rule(
     *pending = Some(next);
 }
 
+fn mark_highlight(style: &AppStyle, x: Pt, w: Pt, pending: &mut Option<Rule>, bands: &mut Vec<(Pt, Pt, Pt, Pt, ColorRole)>) {
+    if !style.highlight || w <= 0.0 { return; }
+    let top = -BAND_TOP * style.size - style.raise;
+    let height = BAND_H * style.size;
+    if let Some(object) = style.object {
+        let upper = top.min(-object.ascent);
+        let lower = (top + height).max(object.descent);
+        if upper < top || lower > top + height {
+            bands.push((x, upper, w, lower - upper, ColorRole::Highlight));
+        }
+    }
+    merge_rule(pending, bands, Rule { key: 0, x, top, w, h: height, color: ColorRole::Highlight });
+}
+
 /// The style span a node belongs to, as an index, for a mark that is drawn per span
 /// rather than per style. A capsule is one: `` `a` `b` `` is one style table entry and
 /// two capsules, and only the span each word sits in tells them apart -- the style id
@@ -10467,7 +10481,7 @@ fn layout_block(
             // And a marked node's band is closed the same way by the first node
             // wearing another style, which is what a plain word in the middle of a
             // sentence does to it.
-            if lit.as_ref().is_some_and(|r| r.key != node.style.0 as u32) {
+            if !st.highlight {
                 end_rule(&mut lit, &mut bands);
             }
             // A capsule is keyed by the span rather than by the style: two code
@@ -10484,6 +10498,7 @@ fn layout_block(
                 // its source, not from the placeholder character's glyphs.
                 ascent = ascent.max(o.ascent);
                 descent = descent.max(o.descent);
+                mark_highlight(st, line_left + slot.x, o.advance, &mut lit, &mut bands);
                 match &st.source {
                     Some(ObjectSource::Image(file)) => {
                         images_out.push((
@@ -10602,24 +10617,7 @@ fn layout_block(
                         },
                     );
                 }
-                if st.highlight && r.width() > 0.0 {
-                    // The band's geometry is the style's own and not the face's: one
-                    // reach and one height for every piece of a marked span, so a
-                    // fallback face in the middle of a word does not seam the band
-                    // into two. `st.raise` walks it up with a script it marks.
-                    merge_rule(
-                        &mut lit,
-                        &mut bands,
-                        Rule {
-                            key: node.style.0 as u32,
-                            x,
-                            top: -BAND_TOP * st.size - st.raise,
-                            w: r.width(),
-                            h: BAND_H * st.size,
-                            color: ColorRole::Highlight,
-                        },
-                    );
-                }
+                mark_highlight(st, x, r.width(), &mut lit, &mut bands);
                 if st.capsule && r.width() > 0.0 {
                     // A code span's capsule: the style's own vertical reach with a pad
                     // of its size reaching out over the advance on both sides. Keyed
@@ -13631,7 +13629,7 @@ fn layout_table(
                     if ruled.as_ref().is_some_and(|r| r.key != node.style.0 as u32) {
                         end_rule(&mut ruled, &mut bars);
                     }
-                    if lit.as_ref().is_some_and(|r| r.key != node.style.0 as u32) {
+                    if !st.highlight {
                         end_rule(&mut lit, &mut bands);
                     }
                     // A cell's code span has a capsule of its own, keyed by the span
@@ -13643,6 +13641,7 @@ fn layout_table(
                     }
                     let mut at = x + pad + shift + slot.x;
                     if let Some(o) = st.object {
+                        mark_highlight(st, at, o.advance, &mut lit, &mut bands);
                         // A formula or a picture inside a cell. The line already gave it
                         // room -- the box was measured when the span was interned, which
                         // is why a cell with a formula in it used to hold exactly that
@@ -13734,22 +13733,7 @@ fn layout_table(
                                 },
                             );
                         }
-                        if st.highlight && width > 0.0 {
-                            // The same style-own geometry as a prose band, so a cell's
-                            // mark and a paragraph's are one band seen in two places.
-                            merge_rule(
-                                &mut lit,
-                                &mut bands,
-                                Rule {
-                                    key: node.style.0 as u32,
-                                    x: drawn,
-                                    top: -BAND_TOP * st.size - st.raise,
-                                    w: width,
-                                    h: BAND_H * st.size,
-                                    color: ColorRole::Highlight,
-                                },
-                            );
-                        }
+                        mark_highlight(st, drawn, width, &mut lit, &mut bands);
                         if st.capsule && width > 0.0 {
                             // A cell's capsule, the same box a paragraph draws: the
                             // style's own vertical reach and a pad of its own size
@@ -14107,7 +14091,10 @@ fn prose_face(theme: &Theme) -> FaceRequest {
 /// No face is asked for, because the object's own pieces -- a bitmap, or a formula's
 /// already-shaped runs -- carry everything the painter needs. `color` still matters:
 /// it is what makes a formula in a heading match the heading's ink.
-fn intern_object(styles: &mut Vec<AppStyle>, source: ObjectSource, color: ColorRole, object: ObjectBox) -> StyleId {
+fn intern_object(
+    styles: &mut Vec<AppStyle>, source: ObjectSource, color: ColorRole, object: ObjectBox,
+    highlight: Option<Pt>,
+) -> StyleId {
     let app = AppStyle {
         face: FaceRequest {
             family: String::new(),
@@ -14117,7 +14104,7 @@ fn intern_object(styles: &mut Vec<AppStyle>, source: ObjectSource, color: ColorR
             italic: false,
             ..Default::default()
         },
-        size: 0.0,
+        size: highlight.unwrap_or(0.0),
         tracking: 0.0,
         color,
         // An object places itself: its pieces carry their own offsets.
@@ -14125,9 +14112,7 @@ fn intern_object(styles: &mut Vec<AppStyle>, source: ObjectSource, color: ColorR
         object: Some(object),
         source: Some(source),
         strike: false,
-        // A figure is not a word: the mark syntax never reaches one, so it never
-        // wears a band.
-        highlight: false,
+        highlight: highlight.is_some(),
         capsule: false,
     };
     if let Some(i) = styles.iter().position(|s| *s == app) {
@@ -14236,7 +14221,7 @@ impl<'a> Objects<'a> {
                         ascent: runs.iter().map(|r| r.ascent).fold(0.0, Pt::max),
                         descent: runs.iter().map(|r| r.descent).fold(0.0, Pt::max),
                     };
-                    return Some(intern_object(styles, ObjectSource::ImageAlt { text, runs }, ColorRole::Muted, box_));
+                    return Some(intern_object(styles, ObjectSource::ImageAlt { text, runs }, ColorRole::Muted, box_, None));
                 };
                 // Sit the figure on the baseline with a small descent so it does not
                 // ride above the text.
@@ -14246,6 +14231,7 @@ impl<'a> Objects<'a> {
                     ObjectSource::Image(path),
                     color,
                     ObjectBox { advance: w, ascent: h - descent, descent },
+                    None,
                 ))
             }
             rubrica_doc::ObjectKind::Math { source, display } => {
@@ -14259,7 +14245,7 @@ impl<'a> Objects<'a> {
                 let req = math_face(theme);
                 let index = self.math.intern(font, &req, &prose.face, source, size, *display)?;
                 let box_ = self.math.get(index)?.object;
-                Some(intern_object(styles, ObjectSource::Math(index), color, box_))
+                Some(intern_object(styles, ObjectSource::Math(index), color, box_, prose.highlight.then_some(size)))
             }
         }
     }
@@ -14433,7 +14419,8 @@ fn prepare_block(
                     Some(obj) => {
                         // Read out of the table before it grows, and by value: the
                         // intern below pushes into it.
-                        let prose = styles[base.0 as usize].clone();
+                        let mut prose = styles[base.0 as usize].clone();
+                        prose.highlight = st.contains(InlineStyle::HIGHLIGHT);
                         objects.intern(font, styles, theme, obj, column, prose).unwrap_or(base)
                     }
                     None => base,
@@ -14494,7 +14481,8 @@ fn prepare_block(
                             let id = if style.contains(InlineStyle::OBJECT) {
                                 match c.objects.iter().find(|o| o.range == sp.range) {
                                     Some(obj) => {
-                                        let prose = styles[cell_base.0 as usize].clone();
+                                        let mut prose = styles[cell_base.0 as usize].clone();
+                                        prose.highlight = style.contains(InlineStyle::HIGHLIGHT);
                                         objects
                                             .intern(font, styles, theme, obj, column, prose)
                                             .unwrap_or(cell_base)
@@ -16996,6 +16984,30 @@ mod tests {
             text == "![Reading plan](rubrica-missing-001.png)"
         ));
         assert!(!view.ops.iter().any(|op| matches!(op, Op::Image { .. })));
+    }
+
+    #[test]
+    fn a_highlight_covers_the_width_of_an_inline_formula_in_prose_and_tables() {
+        let doc = Document::parse(
+            "==Before $x^2$ after==, then $y^2$.\n\n\
+            | Expression |\n| --- |\n| ==total $\\frac{a}{b}$ units== |\n",
+        );
+        let mut font = FontEngine::new().unwrap();
+        let mut math = MathStore::new();
+        let mut diagrams = DiagramStore::new();
+        let mut objects = Objects::new(None, None, &mut math, &mut diagrams);
+        let page = build_ops(&mut font, &Theme::default(), &doc, 800.0, DPI, &mut objects, None);
+        let k = scale_of(DPI);
+        for (source, marked) in [("x^2", true), ("y^2", false), ("\\frac{a}{b}", true)] {
+            let formula = page.math_texts.iter().find(|f| f.source == source).unwrap();
+            let covered = page.ops.iter().any(|op| matches!(op,
+                Op::Rect { x, y, w, h, color: ColorRole::Highlight }
+                    if *x <= formula.x * k + 0.1
+                        && *x + *w >= (formula.x + formula.w) * k - 0.1
+                        && *y < formula.y * k && *y + *h >= formula.y * k
+            ));
+            assert_eq!(covered, marked, "unexpected highlight on {source}");
+        }
     }
 
     /// Dense hits are the case the current one has to survive: with a dozen matches in
