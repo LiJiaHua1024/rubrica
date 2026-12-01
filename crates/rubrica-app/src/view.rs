@@ -9920,19 +9920,28 @@ fn merge_hot(hit: &mut [Vec<(Pt, Pt)>], actions: &[Action], node: &std::ops::Ran
 /// A target whose ink is unopenable -- a relative path, a
 /// citation of a label no note answers -- is not marked at all, so a pointer that
 /// stays an arrow is the reader's answer to "nowhere".
-fn emit_hots(
+fn emit_actions(
+    ops: &mut Vec<Op>,
     hots: &mut Vec<Hot>,
     actions: &[Action],
     hit: &[Vec<(Pt, Pt)>],
     ctx: &Ctx,
-    top: Pt,
-    line_h: Pt,
+    line: std::ops::Range<Pt>,
+    baseline: Pt,
 ) {
     let k = ctx.k;
+    let below = (line.end - baseline).max(0.0);
+    let underline_y = (baseline + (below * 0.6).min(ctx.theme.base * 0.19)) * k;
+    let weight = (ctx.theme.base * k * 0.045).max(0.8);
     for (i, h) in hit.iter().enumerate() {
         let Some(kind) = hot_kind(&actions[i].kind, ctx) else { continue };
         for &(x0, x1) in h {
-            hots.push(Hot { x: x0 * k, y: top * k, w: (x1 - x0) * k, h: line_h * k, kind: kind.clone() });
+            let x = x0 * k;
+            let w = (x1 - x0) * k;
+            hots.push(Hot { x, y: line.start * k, w, h: (line.end - line.start) * k, kind: kind.clone() });
+            if matches!(kind, HotKind::Url(_) | HotKind::Heading(_) | HotKind::Document(_)) {
+                ops.push(Op::Rect { x, y: underline_y, w, h: weight, color: ColorRole::Accent });
+            }
         }
     }
 }
@@ -10683,7 +10692,7 @@ fn layout_block(
         for (file, x, w, a, d) in images_out.drain(..) {
             ops.push(Op::Image { path: file, x, y: (baseline - a) * k, w, h: (a + d) * k });
         }
-        emit_hots(hots, actions, &hit, ctx, top, line_h);
+        emit_actions(ops, hots, actions, &hit, ctx, top..top + line_h, baseline);
         marks.sort_unstable_by_key(|m| m.0);
         // The first character the block has indexed is the first character of the
         // block, wherever on the page it ended up: that line takes the blank line the
@@ -13822,7 +13831,7 @@ fn layout_table(
                         color,
                     });
                 }
-                emit_hots(hots, &c.actions, &hit, ctx, ly, line_h);
+                emit_actions(ops, hots, &c.actions, &hit, ctx, ly..ly + line_h, baseline);
                 marks.sort_unstable_by_key(|m| m.0);
                 let start = consumed;
                 if let Some(mut l) = mark_line(
@@ -14390,7 +14399,7 @@ fn prepare_block(
                     None => base,
                 }
             }
-            _ => intern(styles, &theme.fonts.fallback, r(b.kind, s.style)),
+            _ => intern(styles, &theme.fonts.fallback, r(b.kind, style)),
         };
         spans.push(StyleSpan { range: s.range.start + shift..s.range.end + shift, style: id });
     }
@@ -16908,6 +16917,24 @@ mod tests {
         assert_eq!(region.x + region.content_w - view.wide_offset, button.left);
         view.activate(hit, view.hwnd);
         assert_eq!(view.wide_offset, 0.0);
+    }
+
+    #[test]
+    fn link_underlines_follow_action_geometry_in_prose_code_and_table_cells() {
+        let window = ResizeView::new(
+            "[an ordinary link](https://example.com) and [missing](#absent)\n\n\
+            | Method |\n| --- |\n| [`read_notes`](https://example.com) |\n",
+        );
+        let view = &window.0;
+        let links: Vec<_> = view.hotspots.iter().filter(|h| matches!(h.kind, HotKind::Url(_))).collect();
+        assert_eq!(links.len(), 2);
+        for link in links {
+            assert!(view.ops.iter().any(|op| matches!(op,
+                Op::Rect { x, y, w, color: ColorRole::Accent, .. }
+                    if *x == link.x && *w == link.w && *y > link.y && *y < link.y + link.h
+            )));
+        }
+        assert_eq!(view.ops.iter().filter(|op| matches!(op, Op::Rect { color: ColorRole::Accent, .. })).count(), 2);
     }
 
     /// Dense hits are the case the current one has to survive: with a dozen matches in
