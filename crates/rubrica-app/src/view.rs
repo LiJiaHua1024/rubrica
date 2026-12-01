@@ -1140,11 +1140,12 @@ pub enum WideKind {
     /// worker, and a region outlives it.
     Formula(crate::math::FormulaKey),
     Image(PathBuf),
+    Diagram,
     Table,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub enum Preview {
+#[derive(Clone)]
+enum Preview {
     /// A figure, over the whole window, at whatever scale and offset the reader has
     /// brought it to. See [`crate::viewer`] for the arithmetic and [`View::open_viewer`]
     /// for the gesture that gets here.
@@ -1154,6 +1155,7 @@ pub enum Preview {
     /// far a zoom has to travel -- is answered about one figure even if its file has been
     /// deleted or rewritten in the meantime.
     Image { path: PathBuf, view: Viewer, figure: (f32, f32) },
+    Diagram { ink: Arc<crate::diagram::DiagramInk>, view: Viewer, figure: (f32, f32) },
     Formula(crate::math::FormulaKey),
 }
 
@@ -5646,13 +5648,14 @@ impl View {
             }
             WM_MOUSEWHEEL => {
                 let ticks = ((wp.0 >> 16) & 0xFFFF) as i16 as f32;
-                // A figure is up: the wheel is its magnifier, and the page behind it is
-                // not the reader's business until it is gone.
-                if self.zoom_viewer(ticks, hwnd) {
-                    return LRESULT(0);
-                }
                 let mut pt = POINT { x: lp.0 as i16 as i32, y: (lp.0 >> 16) as i16 as i32 };
                 let _ = ScreenToClient(hwnd, &mut pt);
+                let pointer = (pt.x as f32, pt.y as f32);
+                // A figure is up: the wheel is its magnifier, and the page behind it is
+                // not the reader's business until it is gone.
+                if self.zoom_viewer(ticks, pointer, hwnd) {
+                    return LRESULT(0);
+                }
                 if self.tree_visible
                     && (0.0..self.tree_width).contains(&(pt.x as f32))
                     && (top_bar_height(self.dpi)..self.content_bottom()).contains(&(pt.y as f32))
@@ -6130,9 +6133,8 @@ impl View {
                 // an invisible thing. The window's own frame is outside this: dragging it
                 // by the caption and `Alt`+`F4` are settled before the client area is
                 // asked about anything.
-                if let Some((_, figure, _)) = self.viewer_now() {
-                    let over = matches!(self.preview.as_ref(), Some(Preview::Image { view, .. }) if view.covers(figure, x, y));
-                    if over {
+                if let Some((view, figure, _)) = self.viewer_now() {
+                    if view.covers(figure, x, y) {
                         self.press_at = Some((x, y));
                         let _ = SetCapture(hwnd);
                         return LRESULT(0);
@@ -6801,6 +6803,12 @@ impl View {
                         if matches!(region.kind, WideKind::Formula(_)) {
                             return x >= h.x && x < h.x + h.w && y >= h.y && y < h.y + h.h;
                         }
+                        if region.kind == WideKind::Diagram {
+                            let (top, bottom) = self.wide_view_band();
+                            let control = self.wide_control_rect(region, top, bottom)
+                                .is_some_and(|r| x >= r.left && x < r.right && y >= r.top && y < r.bottom);
+                            return control || (x >= h.x && x < h.x + h.w && y >= h.y && y < h.y + h.h);
+                        }
                     }
                 }
                 if table_rail.is_some() { return false; }
@@ -6839,7 +6847,7 @@ impl View {
         // float over the figure instead of over the sentence it came from. The wait is
         // given up rather than kept, so that closing the figure does not open the note
         // the reader rested on before it.
-        if matches!(self.preview.as_ref(), Some(Preview::Image { .. })) {
+        if self.viewer_now().is_some() {
             if self.note_hover.take().is_some() | self.note_bubble.take().is_some() {
                 let _ = unsafe { KillTimer(Some(hwnd), NOTE_TIMER) };
                 let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
@@ -6930,6 +6938,9 @@ impl View {
         let edge = region.x + region.w;
         let (left, right) = match region.kind {
             WideKind::Table => (edge, edge + size),
+            WideKind::Diagram if edge + size <= reading_right(self.client_w - self.content_dx()) =>
+                (edge, edge + size),
+            WideKind::Diagram => (edge - size.min(region.w), edge),
             WideKind::Formula(_) if region.content_w > region.w + 0.5 =>
                 (edge - size.min(region.w), edge),
             _ => return None,
@@ -6953,6 +6964,7 @@ impl View {
         let (x, y) = self.page_point(x, y)?;
         if let Some(index) = self.table_rail_at(x, y) { return Some(index); }
         self.wide_regions.iter().position(|r| {
+            if r.kind == WideKind::Diagram { return false; }
             let shift = self
                 .wide_active
                 .and_then(|active| self.wide_regions.get(active))
@@ -6981,14 +6993,19 @@ impl View {
     /// The box the viewer draws in: the whole window, less the margin a figure keeps so
     /// that there is a backdrop left to click.
     fn viewer_panel(&self) -> viewer::Rect {
-        viewer::panel_of((self.client_w, self.client_h))
+        let top = top_bar_height(self.dpi);
+        let (x, y, w, h) = viewer::panel_of((self.client_w, self.content_bottom() - top));
+        (x, y + top, w, h)
     }
 
     /// The figure the viewer is showing, its size, and the panel it is drawn in -- the
     /// three answers every viewer gesture needs, or `None` when no figure is up.
-    fn viewer_now(&self) -> Option<(PathBuf, (f32, f32), viewer::Rect)> {
-        let Preview::Image { path, figure, .. } = self.preview.as_ref()? else { return None };
-        Some((path.clone(), *figure, self.viewer_panel()))
+    fn viewer_now(&self) -> Option<(Viewer, (f32, f32), viewer::Rect)> {
+        match self.preview.as_ref()? {
+            Preview::Image { view, figure, .. } | Preview::Diagram { view, figure, .. } =>
+                Some((*view, *figure, self.viewer_panel())),
+            Preview::Formula(_) => None,
+        }
     }
 
     /// Put a figure up in the viewer, at fit. `drawn` is the box the reader clicked on
@@ -7004,23 +7021,41 @@ impl View {
         let figure = self.figure_dip(&path).unwrap_or(drawn);
         let panel = self.viewer_panel();
         self.preview = Some(Preview::Image { path, view: Viewer::fit(figure, panel, now_ms()), figure });
-        // A note the pointer was resting on belongs to the page, and the page is behind
-        // the figure now: its wait is given up here rather than left to fire over the
-        // picture a moment after the reader asked to see it.
-        self.note_hover = None;
-        if self.note_bubble.take().is_some() {
-            let _ = unsafe { KillTimer(Some(hwnd), NOTE_TIMER) };
-        }
-        // A figure with more than one frame starts playing the moment it is up.
+        self.close_note_bubble();
         self.arm_animation(hwnd);
         let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
     }
 
+    fn open_diagram_viewer(&mut self, region: &WideRegion) {
+        let Some(ink) = self.ops.iter().find_map(|op| match op {
+            Op::Diagram { left, top, right, bottom, shapes, runs } if *left == region.x && *top == region.y =>
+                Some(crate::diagram::DiagramInk {
+                    left: *left, top: *top, right: *right, bottom: *bottom,
+                    shapes: shapes.clone(), runs: runs.clone(),
+                }),
+            _ => None,
+        }) else { return };
+        let natural = region.content_w / region.w.max(1.0);
+        let figure = (region.content_w, region.h * natural);
+        let panel = self.viewer_panel();
+        let mut view = Viewer::fit(figure, panel, now_ms());
+        // Open large diagrams at their designed text size when a full fit would
+        // make the labels small again. F fits the whole graph on demand.
+        if view.scale < 0.8 {
+            view = Viewer::actual(figure, panel, now_ms());
+        }
+        self.preview = Some(Preview::Diagram { ink: Arc::new(ink), view, figure });
+        self.close_note_bubble();
+    }
+
     /// Put a new viewer state up, keeping the figure it belongs to.
     fn set_viewer(&mut self, view: Viewer, hwnd: HWND) {
-        let Some(Preview::Image { path, figure, .. }) = self.preview.take() else { return };
-        self.preview = Some(Preview::Image { path, view, figure });
-        let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+        if let Some(Preview::Image { view: current, .. } | Preview::Diagram { view: current, .. }) =
+            self.preview.as_mut()
+        {
+            *current = view;
+            let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+        }
     }
 
     /// The wheel, while a figure is up: a notch is a step of zoom, anchored where the
@@ -7029,20 +7064,12 @@ impl View {
     /// The whole wheel goes to the figure rather than only its plain roll, because the
     /// figure is what the reader is looking at: `Ctrl`'s document zoom and `Shift`'s
     /// table pan both belong to a page that is not on screen.
-    fn zoom_viewer(&mut self, ticks: f32, hwnd: HWND) -> bool {
-        let Some((_, figure, panel)) = self.viewer_now() else { return false };
+    fn zoom_viewer(&mut self, ticks: f32, anchor: (f32, f32), hwnd: HWND) -> bool {
+        let Some((view, figure, panel)) = self.viewer_now() else { return false };
         if !ticks.is_finite() || ticks == 0.0 {
             return true;
         }
-        let Some(Preview::Image { view, .. }) = self.preview.as_ref() else { return false };
-        let view = *view;
-        // The pointer, in the window's own coordinates: the wheel message carries screen
-        // coordinates, and the anchor has to be where the reader is looking.
-        let mut pt = POINT::default();
-        let _ = unsafe { GetCursorPos(&mut pt) };
-        let _ = unsafe { ScreenToClient(hwnd, &mut pt) };
-        let anchor = (pt.x as f32, pt.y as f32);
-        self.set_viewer(view.zoomed(viewer::ZOOM_STEP.powf(ticks), anchor, figure, panel), hwnd);
+        self.set_viewer(view.zoomed(viewer::ZOOM_STEP.powf(ticks / 120.0), anchor, figure, panel), hwnd);
         true
     }
 
@@ -7055,9 +7082,7 @@ impl View {
     /// cannot see. Every other key falls through to the window, so `Ctrl`+`W` and
     /// `Ctrl`+`Tab` keep working from inside the viewer.
     fn key_viewer(&mut self, key: u32, hwnd: HWND) -> bool {
-        let Some((_, figure, panel)) = self.viewer_now() else { return false };
-        let Some(Preview::Image { view, .. }) = self.preview.as_ref() else { return false };
-        let view = *view;
+        let Some((view, figure, panel)) = self.viewer_now() else { return false };
         let middle = (panel.0 + panel.2 * 0.5, panel.1 + panel.3 * 0.5);
         let next = match key {
             k if k == VK_ESCAPE.0 as u32 => None,
@@ -7083,10 +7108,8 @@ impl View {
     /// The press that starts the drag is the one [`View::press_at`] already remembers:
     /// a press on a figure never reaches the text path, so the two never contend for it.
     fn pan_viewer(&mut self, x: f32, y: f32, hwnd: HWND) -> bool {
-        let Some((_, figure, panel)) = self.viewer_now() else { return false };
+        let Some((view, figure, panel)) = self.viewer_now() else { return false };
         let Some((px, py)) = self.press_at else { return false };
-        let Some(Preview::Image { view, .. }) = self.preview.as_ref() else { return false };
-        let view = *view;
         self.set_viewer(view.panned(x - px, y - py, figure, panel), hwnd);
         self.press_at = Some((x, y));
         true
@@ -7480,6 +7503,7 @@ impl View {
                 let Some(region) = self.wide_regions.get(index).cloned() else { return };
                 match region.kind {
                     WideKind::Image(path) => self.open_viewer(path, (region.content_w, region.h), hwnd),
+                    WideKind::Diagram => self.open_diagram_viewer(&region),
                     WideKind::Formula(key) => self.preview = Some(Preview::Formula(key)),
                     WideKind::Table => {
                         let offset = if self.wide_active == Some(index) { self.wide_offset } else { 0.0 };
@@ -10304,6 +10328,14 @@ fn layout_block(
         if let Some(entry) = ctx.diagrams.get(index) {
             let ink = crate::diagram::paint(font, entry, left, y + theme.base * 0.25, column, k);
             let bottom = ink.bottom;
+            let index = wide.len();
+            let w = ink.right - ink.left;
+            let h = ink.bottom - ink.top;
+            wide.push(WideRegion {
+                kind: WideKind::Diagram, x: ink.left, y: ink.top, w, h,
+                content_w: entry.scene.width * k,
+            });
+            hots.push(Hot { x: ink.left, y: ink.top, w, h, kind: HotKind::Wide(index) });
             ops.push(Op::Diagram {
                 left: ink.left,
                 top: ink.top,
@@ -12439,9 +12471,8 @@ impl View {
             self.draw_page_overlays(&target, up, top, bottom);
             self.draw_wide_controls(&target, up, top, bottom, false, true);
             target.PopAxisAlignedClip();
-            target.SetTransform(&Matrix3x2::translation(content_dx, 0.0));
-            self.draw_preview(&target);
             target.SetTransform(&Matrix3x2::identity());
+            self.draw_preview(&target);
             // The thumb is drawn from its geometry rather than as an op, because an op
             // would mean relaying out the document on every wheel tick. It is the only
             // sign the reader has that the edge of the window can be gripped.
@@ -12704,38 +12735,48 @@ impl View {
 
     unsafe fn draw_preview(&mut self, target: &ID2D1RenderTarget) {
         let Some(preview) = self.preview.clone() else { return };
+        if self.viewer_now().is_some() {
+            if let Some(brush) = self.brushes.get(&ColorRole::Surface) {
+                target.FillRectangle(&D2D_RECT_F {
+                    left: 0.0, top: top_bar_height(self.dpi),
+                    right: self.client_w, bottom: self.content_bottom(),
+                }, brush);
+            }
+        }
         let panel = D2D_RECT_F {
             left: self.client_w * 0.08,
             top: self.client_h * 0.08,
             right: self.client_w * 0.92,
             bottom: self.client_h * 0.92,
         };
-        if let Some(brush) = self.brushes.get(&ColorRole::Surface).cloned() {
-            target.FillRectangle(&panel, &brush);
-        }
         match preview {
             Preview::Image { path, view, figure } => {
-                // The figure takes the whole window. The panel the formula keeps is a
-                // dialog around a thing that is one line tall; a figure is the reason
-                // the reader clicked, and what they asked for is the picture and nothing
-                // else -- the overlay this viewer answers to, in the only size a window
-                // can give it.
-                let backdrop = D2D_RECT_F {
-                    left: 0.0,
-                    top: 0.0,
-                    right: self.client_w,
-                    bottom: self.client_h,
-                };
-                if let Some(brush) = self.brushes.get(&ColorRole::Surface).cloned() {
-                    target.FillRectangle(&backdrop, &brush);
-                }
                 let (x, y, w, h) = view.rect(figure);
                 let r = D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h };
                 if let Some(bmp) = self.images.as_ref().and_then(|s| s.bitmap_frame(target, &path, view.frame)) {
                     target.DrawBitmap(&bmp, Some(&r), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
                 }
             }
+            Preview::Diagram { ink, view, figure } => {
+                let (x, y, w, _) = view.rect(figure);
+                let scale = w / (ink.right - ink.left).max(1.0);
+                let (px, py, pw, ph) = self.viewer_panel();
+                let clip = D2D_RECT_F { left: px, top: py, right: px + pw, bottom: py + ph };
+                target.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                target.SetTransform(&Matrix3x2 {
+                    M31: x - ink.left * scale, M32: y - ink.top * scale,
+                    ..Matrix3x2::scale(scale, scale)
+                });
+                let mut brush = |role| self.brushes.get(&role).cloned();
+                crate::diagram::paint_diagram_shapes(target, &self.d2d, &ink.shapes, 0.0, 0.0, &mut brush);
+                self.draw_runs(target, &ink.runs, 0.0);
+                target.SetTransform(&Matrix3x2::identity());
+                target.PopAxisAlignedClip();
+            }
             Preview::Formula(key) => {
+                if let Some(brush) = self.brushes.get(&ColorRole::Surface) {
+                    target.FillRectangle(&panel, brush);
+                }
                 // The index the page's styles carry names an entry in the store that
                 // set it, and a worker layout's store died with the worker -- so what
                 // the region carries instead is the key. The window's own store may
@@ -17008,6 +17049,31 @@ mod tests {
             ));
             assert_eq!(covered, marked, "unexpected highlight on {source}");
         }
+    }
+
+    #[test]
+    fn a_wide_mermaid_diagram_opens_and_zooms_without_changing_document_zoom() {
+        let mut window = ResizeView::new(
+            "```mermaid\nflowchart LR\nA[First long process] --> B[Second long process] --> C[Third long process] --> D[Fourth long process]\n```\n",
+        );
+        window.resize(400, 550);
+        window.0.relayout();
+        let view = &mut window.0;
+        let region = view.wide_regions.iter().find(|r| r.kind == WideKind::Diagram).unwrap();
+        assert!(region.content_w > region.w);
+        let (top, bottom) = view.wide_view_band();
+        let button = view.wide_control_rect(region, top, bottom).unwrap();
+        let pointer = view.client_point((button.left + button.right) * 0.5, button.top + 1.0).unwrap();
+        let hot = view.hot_at(pointer.0, pointer.1).unwrap();
+        view.activate(hot, view.hwnd);
+        assert!(matches!(view.preview.as_ref(), Some(Preview::Diagram { .. })));
+        let before = view.viewer_now().unwrap().0.scale;
+        let reading_zoom = view.theme.zoom;
+        assert!(view.zoom_viewer(120.0, pointer, view.hwnd));
+        assert!((view.viewer_now().unwrap().0.scale - before * viewer::ZOOM_STEP).abs() < 0.001);
+        assert_eq!(view.theme.zoom, reading_zoom);
+        assert!(view.key_viewer(VK_ESCAPE.0 as u32, view.hwnd));
+        assert!(view.preview.is_none());
     }
 
     /// Dense hits are the case the current one has to survive: with a dozen matches in
