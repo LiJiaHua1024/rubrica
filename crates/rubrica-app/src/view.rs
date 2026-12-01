@@ -2712,6 +2712,11 @@ fn scroll_dip(scroll: Pt, dpi: f32) -> Pt {
     scroll * scale_of(dpi)
 }
 
+/// The display list's translation puts document scroll zero below the tab strip.
+fn scroll_paint_offset(scroll: Pt, dpi: f32) -> Pt {
+    scroll_dip(scroll, dpi) - TOPBAR_H
+}
+
 /// Milliseconds since the machine booted, which is the only clock a resting pointer
 /// needs: it costs nothing to read, it runs through sleep, and it wraps every
 /// forty-nine days rather than the century a `u64` would buy nothing for.
@@ -2721,13 +2726,10 @@ fn now_ms() -> u32 {
 
 /// The document y represented by a pointer y in the reader's client area.
 ///
-/// This is the inverse of the document transform used while painting: the page is drawn
-/// below the tab strip and lifted by the scroll, so the scroll is added back here and
-/// the strip is not -- a pointer below the strip names the document y the paint put
-/// there, and a pointer on the strip is nobody's business but the tab bar's.
+/// Invert the paint transform so hit testing uses the same viewport origin.
 #[inline]
 fn document_y(client_y: f32, scroll: Pt, dpi: f32) -> f32 {
-    client_y + scroll_dip(scroll, dpi)
+    client_y + scroll_paint_offset(scroll, dpi)
 }
 
 /// One rung of the measure ladder either way, stopping at both ends rather than
@@ -4973,7 +4975,7 @@ impl View {
         let top = if self.reading_mode == ReadingMode::Stack && self.layout_job.is_none() {
             self.page_start(self.current_page_index()).unwrap_or(0.0) * scale_of(self.dpi)
         } else {
-            scroll_dip(self.scroll, self.dpi) + TOPBAR_H
+            scroll_dip(self.scroll, self.dpi)
         };
         let bottom = top + (self.content_bottom() - TOPBAR_H).max(1.0);
         let band = visible_band(&self.ops, &self.ops_reach, top, bottom, self.ops_sorted);
@@ -6681,7 +6683,7 @@ impl View {
             let inside = cx >= layout.left && cx <= layout.left + layout.width && cy >= layout.top;
             inside.then_some((cx, cy))
         } else {
-            let cy = y - scroll_dip(self.scroll, self.dpi);
+            let cy = y - scroll_paint_offset(self.scroll, self.dpi);
             (cy >= TOPBAR_H).then_some((x + self.content_dx() + self.resize_page_shift(), cy))
         }
     }
@@ -7307,7 +7309,7 @@ impl View {
             return;
         }
         let (top, bottom) = (l.y / k, (l.y + l.h) / k);
-        let view = self.client_h / k;
+        let view = (self.content_bottom() - TOPBAR_H).max(1.0) / k;
         if top < self.scroll {
             self.scroll = top;
         } else if bottom > self.scroll + view {
@@ -12230,17 +12232,8 @@ impl View {
             let content_dx = self.content_dx();
             let page_dx = content_dx + self.resize_page_shift();
             target.SetTransform(&Matrix3x2::translation(page_dx, 0.0));
-            // The display list is measured from the top of the document, so the whole of
-            // it is lifted by the scroll here and nowhere else: a wheel tick costs one
-            // subtraction at paint time rather than a relayout of the page, which is the
-            // difference between scrolling at the frame rate and building the page again.
-            // The strip is not part of the lift -- the page is drawn where the strip
-            // ends, which is what keeps its first line under the tabs, not over them.
-            let up = scroll_dip(self.scroll, self.dpi);
-            // The document's two edges that the window is over. The strip's own height
-            // belongs to the band the viewport shows, though not to where ink lands:
-            // document y = `top` is the first line under the strip, at client y = TOPBAR_H.
-            let top = up + TOPBAR_H;
+            let up = scroll_paint_offset(self.scroll, self.dpi);
+            let top = scroll_dip(self.scroll, self.dpi);
             let bottom = top + (self.content_bottom() - TOPBAR_H).max(1.0);
             self.draw_document(
                 &target,
@@ -16899,17 +16892,13 @@ mod tests {
 
     #[test]
     fn a_line_is_painted_where_a_click_is_asked_of_it() {
-        // Two ends of one transform: paint lifts the display list by the scroll alone,
-        // into the band below the strip, and a pointer's y gains the scroll back before
-        // the list is asked. A sign flipped on either end is a page that shows one
-        // paragraph and marks the one above it -- and nothing outside a window would
-        // notice, so the round trip is the check.
+        // Hit testing and painting use the same origin below the strip.
         let sel = vec![
             sel_line("first", 0.0, Join::None),
             sel_line("second", 180.0, Join::None),
         ];
         for scroll in [0.0, 20.0] {
-            let up = scroll_dip(scroll, DPI);
+            let up = scroll_paint_offset(scroll, DPI);
             let painted_y = sel[1].y - up;
             assert!(
                 (TOPBAR_H..800.0).contains(&painted_y),
@@ -16932,7 +16921,7 @@ mod tests {
     ///
     /// Stated. Let the window be on a monitor of `dpi` and let `k = scale_of(dpi)`. A
     /// document *point* `P` is held by the display list at document pixel `Y = P * k`.
-    /// Paint lifts the list by `up = scroll_dip(scroll, dpi) = scroll * k` and hands the
+    /// Paint lifts the list by `up = scroll * k - TOPBAR_H` and hands the
     /// result to a target pinned at `TARGET_DPI`, whose unit is `u = unit_px(TARGET_DPI)`
     /// physical pixels, so `P` is painted at physical client y `(Y - up) * u`. A click is
     /// handed a physical client y, and `document_y` adds the scroll back. The two ends
@@ -16960,9 +16949,9 @@ mod tests {
             // The strip is the chrome offset both ends share: the first line under it is
             // at client `TOPBAR_H`, and it is the same line a click there names.
             for scroll in [0.0, 20.0, 400.0] {
-                let up = scroll_dip(scroll, dpi);
+                let up = scroll_paint_offset(scroll, dpi);
                 assert!(
-                    (document_y(TOPBAR_H, scroll, dpi) - (TOPBAR_H + up)).abs() < 1e-3,
+                    (document_y(TOPBAR_H, scroll, dpi) - scroll_dip(scroll, dpi)).abs() < 1e-3,
                     "at {dpi} dpi the strip is not where the page starts under it"
                 );
                 for p in [0.0, 10.0, 96.5, 600.0, 2500.0] {
