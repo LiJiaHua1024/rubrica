@@ -39,7 +39,8 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_LAYER_OPTIONS_INITIALIZE_FOR_CLEARTYPE, D2D1_LAYER_PARAMETERS, D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES,
     D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
     D2D1_DRAW_TEXT_OPTIONS, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE,
-    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1RenderTarget,
+    D2D1_ANTIALIAS_MODE_ALIASED, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ELLIPSE,
+    ID2D1Factory, ID2D1HwndRenderTarget, ID2D1RenderTarget,
     ID2D1SolidColorBrush, D2D1CreateFactory,
 };
 use windows::Win32::Graphics::Imaging::{
@@ -117,7 +118,7 @@ use crate::diagram::DiagramStore;
 use crate::math::MathStore;
 use crate::tree::{self, Entry as TreeEntry, EntryKind as TreeEntryKind};
 use rubrica_workspace::{DocumentRef, FileRef, FolderRef, Places, Tab, TabId, TabKind, Workspace};
-use crate::theme::{ColorRole, Leading, Measure, Role, TableLines, TextFace, Theme, Zoom};
+use crate::theme::{ColorRole, Leading, Measure, TableLines, TextFace, Theme, Zoom};
 use crate::viewer::{self, Viewer};
 use crate::shortcuts::Shortcut;
 use crate::{Error, Result};
@@ -251,6 +252,8 @@ struct PageStackLayout {
 }
 
 const PAGE_STACK_INSET: f32 = 18.0;
+const READING_RIGHT_GUTTER: f32 = PAGE_STACK_INSET + 1.0;
+const WIDE_CONTROL_SIZE: Pt = 14.0;
 const PAGE_STACK_GAP: f32 = 12.0;
 const PAGE_STACK_PEEK: f32 = 10.0;
 const PAGE_FOOTER_H: f32 = 30.0;
@@ -2767,6 +2770,10 @@ fn step_measure(from: usize, delta: i32) -> usize {
 
 pub(crate) fn pan_offset(content_w: Pt, visible_w: Pt, requested: Pt) -> Pt {
     (requested).clamp(0.0, (content_w - visible_w).max(0.0))
+}
+
+fn reading_right(width: f32) -> f32 {
+    width - READING_RIGHT_GUTTER.min(width * 0.12)
 }
 
 /// The x shift an op at `(x, y)` takes from the region being panned: the whole
@@ -5662,13 +5669,16 @@ impl View {
                     // moved over the prose beside it would shift a region that is no
                     // longer on screen, and the wheel would repaint a page that has not
                     // changed -- a dead mouse rather than a wrong page.
-                    self.wide_active = self.wide_region_at(pt.x as f32, pt.y as f32);
-                    if self.pan_wide(ticks) {
-                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    if let Some(index) = self.wide_region_at(pt.x as f32, pt.y as f32) {
+                        if self.wide_active != Some(index) {
+                            self.wide_active = Some(index);
+                            self.wide_offset = 0.0;
+                        }
+                        self.pan_wide(ticks);
                     } else {
                         self.wheel_navigation(ticks, hwnd);
-                        let _ = InvalidateRect(Some(hwnd), None, false);
                     }
+                    let _ = InvalidateRect(Some(hwnd), None, false);
                 } else if held(VK_CONTROL) {
                     // The one gesture every Windows reader already means: `Ctrl` turns
                     // the wheel from a scroller into a magnifier. A notch is a whole
@@ -6682,7 +6692,9 @@ impl View {
             let start = self.page_start(index).unwrap_or(0.0);
             Some((x - tx, y + start * scale_of(self.dpi) - body_top))
         } else {
-            if y < top_bar_height(self.dpi) || y >= self.content_bottom() || x < self.content_dx() { return None; }
+            if y < top_bar_height(self.dpi) || y >= self.content_bottom() || x < self.content_dx()
+                || x >= self.content_dx() + reading_right(self.client_w - self.content_dx())
+            { return None; }
             Some((x - self.content_dx() - self.resize_page_shift(), document_y(y, self.scroll, self.dpi)))
         }
     }
@@ -6773,14 +6785,24 @@ impl View {
     /// document, so the only translation the test needs is the scroll.
     fn hot_at(&self, x: f32, y: f32) -> Option<usize> {
         let (x, y) = self.page_point(x, y)?;
+        let table_rail = self.table_rail_at(x, y);
         self.hotspots
             .iter()
             .position(|h| {
-                // A wide table owns no click: its body is prose to select, and the pan
-                // gesture finds its region on its own when the shifted wheel asks for it.
-                if matches!(&h.kind, HotKind::Wide(i) if self.wide_regions.get(*i).is_some_and(|r| r.kind == WideKind::Table)) {
-                    return false;
+                if let HotKind::Wide(i) = h.kind {
+                    if let Some(region) = self.wide_regions.get(i) {
+                        if region.kind == WideKind::Table {
+                            if table_rail != Some(i) { return false; }
+                            let (top, bottom) = self.wide_view_band();
+                            return self.wide_control_rect(region, top, bottom)
+                                .is_some_and(|r| x >= r.left && x < r.right && y >= r.top && y < r.bottom);
+                        }
+                        if matches!(region.kind, WideKind::Formula(_)) {
+                            return x >= h.x && x < h.x + h.w && y >= h.y && y < h.y + h.h;
+                        }
+                    }
                 }
+                if table_rail.is_some() { return false; }
                 let shift = self
                     .wide_active
                     .and_then(|i| self.wide_regions.get(i))
@@ -6879,9 +6901,43 @@ impl View {
             .map_or(0.0, |r| region_shift(r, self.wide_offset, x, y))
     }
 
-    fn pan_wide(&mut self, ticks: f32) -> bool {
-        let Some(index) = self.wide_active else { return false };
-        let Some(region) = self.wide_regions.get(index).cloned() else { return false };
+    fn wide_view_band(&self) -> (f32, f32) {
+        if self.reading_mode == ReadingMode::Stack && self.layout_job.is_none() {
+            let index = self.current_page_index();
+            let top = self.page_start(index).unwrap_or(0.0) * scale_of(self.dpi);
+            (top, top + self.page_content_height(index))
+        } else {
+            let top = scroll_dip(self.scroll, self.dpi);
+            (top, top + (self.content_bottom() - top_bar_height(self.dpi)).max(1.0))
+        }
+    }
+
+    fn table_rail_at(&self, x: f32, y: f32) -> Option<usize> {
+        self.wide_regions.iter().position(|r| {
+            r.kind == WideKind::Table && x >= r.x + r.w
+                && y >= r.y && y < r.y + r.h
+        })
+    }
+
+    fn wide_control_rect(&self, region: &WideRegion, top: f32, bottom: f32) -> Option<D2D_RECT_F> {
+        let size = WIDE_CONTROL_SIZE * scale_of(self.dpi);
+        let y = region.y.max(top);
+        let end = (region.y + region.h).min(bottom);
+        if end - y < size * 0.6 {
+            return None;
+        }
+        let edge = region.x + region.w;
+        let (left, right) = match region.kind {
+            WideKind::Table => (edge, edge + size),
+            WideKind::Formula(_) if region.content_w > region.w + 0.5 =>
+                (edge - size.min(region.w), edge),
+            _ => return None,
+        };
+        Some(D2D_RECT_F { left, top: y, right, bottom: (y + size).min(end) })
+    }
+
+    fn pan_wide(&mut self, ticks: f32) {
+        let Some(region) = self.wide_active.and_then(|i| self.wide_regions.get(i)) else { return };
         // A roll toward the reader moves the view toward the right edge, the
         // browser's mapping: the side a wide table loses to the window is the
         // one its reader is reaching for, and that roll is the first one made.
@@ -6890,11 +6946,11 @@ impl View {
             region.w,
             self.wide_offset - ticks / 120.0 * WHEEL_STEP * scale_of(self.dpi),
         );
-        true
     }
 
     fn wide_region_at(&self, x: f32, y: f32) -> Option<usize> {
         let (x, y) = self.page_point(x, y)?;
+        if let Some(index) = self.table_rail_at(x, y) { return Some(index); }
         self.wide_regions.iter().position(|r| {
             let shift = self
                 .wide_active
@@ -7112,6 +7168,7 @@ impl View {
     /// at, which is where its prose is hit too.
     fn cell_under(&self, x: f32, y: f32) -> Option<(usize, usize, usize)> {
         let (x, y) = self.page_point(x, y)?;
+        if self.table_rail_at(x, y).is_some() { return None; }
         let at = crate::cells::cell_at(&self.cells, self.unpan_x(x, y), y)?;
         crate::cells::grid_of(&self.cells, at)
     }
@@ -7424,8 +7481,13 @@ impl View {
                     WideKind::Image(path) => self.open_viewer(path, (region.content_w, region.h), hwnd),
                     WideKind::Formula(key) => self.preview = Some(Preview::Formula(key)),
                     WideKind::Table => {
+                        let offset = if self.wide_active == Some(index) { self.wide_offset } else { 0.0 };
                         self.wide_active = Some(index);
-                        self.wide_offset = 0.0;
+                        self.wide_offset = if offset >= region.content_w - region.w - 0.5 {
+                            0.0
+                        } else {
+                            pan_offset(region.content_w, region.w, offset + region.w * 0.8)
+                        };
                     }
                 }
                 let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
@@ -12337,6 +12399,11 @@ impl View {
             }
             let content_dx = self.content_dx();
             let page_dx = content_dx + self.resize_page_shift();
+            target.PushAxisAlignedClip(&D2D_RECT_F {
+                left: content_dx, top: top_bar_height(self.dpi),
+                right: content_dx + reading_right(self.client_w - content_dx),
+                bottom: self.content_bottom(),
+            }, D2D1_ANTIALIAS_MODE_ALIASED);
             target.SetTransform(&Matrix3x2::translation(page_dx, 0.0));
             let up = scroll_paint_offset(self.scroll, self.dpi);
             let top = scroll_dip(self.scroll, self.dpi);
@@ -12351,18 +12418,11 @@ impl View {
                 self.ops_sorted,
                 true,
             );
-            // The preview and the note bubble are laid out in window coordinates
-            // -- a bubble hangs beside the mark that opened it wherever the page put
-            // it -- so they are drawn before the content translation is applied,
-            // exactly as the page-stack branch above does.
-            target.SetTransform(&Matrix3x2::identity());
+            self.draw_page_overlays(&target, up, top, bottom);
+            self.draw_wide_controls(&target, up, top, bottom, false, true);
+            target.PopAxisAlignedClip();
             target.SetTransform(&Matrix3x2::translation(content_dx, 0.0));
             self.draw_preview(&target);
-            target.SetTransform(&Matrix3x2::translation(page_dx, 0.0));
-            // Search marks, selection bands, and the caret all belong to the page that
-            // is currently in front. Their line indexes stay global, so snapping to a
-            // new page never changes what a selection means.
-            self.draw_page_overlays(&target, up, top, bottom);
             target.SetTransform(&Matrix3x2::identity());
             // The thumb is drawn from its geometry rather than as an op, because an op
             // would mean relaying out the document on every wheel tick. It is the only
@@ -12535,6 +12595,7 @@ impl View {
             let doc_top = header.y * k;
             self.draw_document(target, &header.ops, &[], doc_top - top, doc_top,
                 doc_top + header.height * k, false, true);
+            self.draw_wide_controls(target, doc_top - top, doc_top, doc_top + header.height * k, true, false);
             target.PopAxisAlignedClip();
         }
         let up = start * k - body_top;
@@ -12563,6 +12624,7 @@ impl View {
             if paint.paints_marks() {
                 self.draw_page_overlays(target, up, band_top, band_bottom);
             }
+            self.draw_wide_controls(target, up, band_top, band_bottom, true, paint.paints_marks());
         }
         target.PopAxisAlignedClip();
         target.SetTransform(&Matrix3x2::identity());
@@ -13121,6 +13183,56 @@ impl View {
                     }
                     self.draw_runs(target, &shifted, up);
                 }
+            }
+        }
+    }
+
+    /// The table's control rail sits outside the visible cells. The page and the
+    /// rail share a clip, so no content can appear underneath the vertical thumb.
+    unsafe fn draw_wide_controls(
+        &self, target: &ID2D1RenderTarget, up: Pt, top: Pt, bottom: Pt, card: bool, controls: bool,
+    ) {
+        let Some(ink) = self.brushes.get(&ColorRole::Text) else { return };
+        let Some(fill) = self.brushes.get(&ColorRole::TabInactive) else { return };
+        let size = WIDE_CONTROL_SIZE * scale_of(self.dpi);
+        let mut paper = self.brushes.get(&ColorRole::PageSurface).filter(|_| card).cloned();
+        for (index, region) in self.wide_regions.iter().enumerate() {
+            if region.y + region.h <= top || region.y >= bottom { continue; }
+            if region.kind == WideKind::Table {
+                let edge = region.x + region.w;
+                let rail = D2D_RECT_F {
+                    left: edge, right: edge + size + READING_RIGHT_GUTTER,
+                    top: region.y.max(top) - up, bottom: (region.y + region.h).min(bottom) - up,
+                };
+                if paper.is_none() {
+                    paper = target.CreateSolidColorBrush(&d2d(self.palette.bg), None).ok();
+                }
+                if let Some(brush) = &paper { target.FillRectangle(&rail, brush); }
+            }
+            if !controls { continue; }
+            let Some(mut rect) = self.wide_control_rect(region, top, bottom) else { continue };
+            rect.top -= up;
+            rect.bottom -= up;
+            let (x, y) = ((rect.left + rect.right) * 0.5, (rect.top + rect.bottom) * 0.5);
+            let r = ((rect.right - rect.left).min(rect.bottom - rect.top) * 0.5 - 1.0).max(1.0);
+            target.FillEllipse(&D2D1_ELLIPSE { point: Vector2::new(x, y), radiusX: r, radiusY: r }, fill);
+            let line = |a, b, c, d| {
+                target.DrawLine(Vector2::new(x + a, y + b), Vector2::new(x + c, y + d),
+                    ink, unit_px(self.dpi), None);
+            };
+            let arm = r * 0.46;
+            if region.kind == WideKind::Table {
+                let at_end = self.wide_active == Some(index) && self.wide_offset >= region.content_w - region.w - 0.5;
+                let tip = if at_end { -arm } else { arm };
+                line(-arm, 0.0, arm, 0.0);
+                line(0.0, -arm, tip, 0.0);
+                line(0.0, arm, tip, 0.0);
+            } else {
+                line(-arm, arm, arm, -arm);
+                line(-arm, arm, -arm, 0.0);
+                line(-arm, arm, 0.0, arm);
+                line(arm, -arm, arm, 0.0);
+                line(arm, -arm, 0.0, -arm);
             }
         }
     }
@@ -13885,25 +13997,24 @@ fn layout_table(
     // already holds whole -- one the squeeze brought back, or one whose natural
     // width the margins absorbed -- is fully visible where it stands, and slides
     // off its design for nothing, so it owns no region and no pan.
-    let hidden = (left + total) - client_pt;
+    let right = reading_right(client_pt * k) / k;
+    let hidden = (left + total) - right;
     if hidden > 0.0 {
         let index = wide.len();
+        let visible = (right - left - WIDE_CONTROL_SIZE).max(1.0);
         wide.push(WideRegion {
             kind: WideKind::Table,
             x: left * k,
             y: grid_top * k,
-            // The span the window can show of the grid's own reach. The pan
-            // travels `content_w - w`, which this makes exactly the hidden
-            // part: panned to its end, the grid's right edge sits flush with
-            // the window's, and not a step further into the margin.
-            w: (client_pt - left) * k,
+            // Keep the rightmost visible cell clear of the control and scrollbar.
+            w: visible * k,
             h: (y - grid_top) * k,
             content_w: total * k,
         });
         hots.push(Hot {
             x: left * k,
             y: grid_top * k,
-            w: (client_pt - left) * k,
+            w: visible * k,
             h: (y - grid_top) * k,
             kind: HotKind::Wide(index),
         });
@@ -16017,7 +16128,8 @@ pub fn build_in_chunks(
     // Window geometry rather than document geometry, so it is the same for every window
     // and is asked once.
     let wide_limit = {
-        let available = (client_pt - margin * 0.5).max(column);
+        let gutter = client_pt - reading_right(client_w) / k;
+        let available = (client_pt - (margin * 0.5).max(2.0 * gutter)).max(column);
         column + (available - column) * theme.wide_table_factor.clamp(0.0, 1.0)
     };
 
@@ -16775,6 +16887,29 @@ mod tests {
         assert_eq!(view.cell_under(cx, cy), Some((0, 1, 3)));
     }
 
+    #[test]
+    fn a_wide_table_control_pans_the_table_without_occluding_its_last_cell() {
+        let source = "| A | B | C | D |\n| --- | --- | --- | --- |\n| `secondOrderConstraintCoefficient` | `integratorPrecisionToleranceConstant` | `additionalCalibrationCoefficient` | needle |\n";
+        let mut window = ResizeView::new(source);
+        window.resize(400, 500);
+        window.0.relayout();
+        let view = &mut window.0;
+        let region = view.wide_regions.iter().find(|r| r.kind == WideKind::Table).unwrap().clone();
+        let (top, bottom) = view.wide_view_band();
+        let button = view.wide_control_rect(&region, top, bottom).unwrap();
+        let (x, y) = view.client_point((button.left + button.right) * 0.5, button.top + 2.0).unwrap();
+        let hit = view.hot_at(x, y).unwrap();
+        assert!(button.right <= view.thumb_rect().map_or(view.client_w, |r| r.0));
+        assert!(view.cell_under(x, y).is_none());
+        let end = region.content_w - region.w;
+        let steps = (end / (region.w * 0.8)).ceil() as usize;
+        for _ in 0..steps { view.activate(hit, view.hwnd); }
+        assert_eq!(view.wide_offset, end);
+        assert_eq!(region.x + region.content_w - view.wide_offset, button.left);
+        view.activate(hit, view.hwnd);
+        assert_eq!(view.wide_offset, 0.0);
+    }
+
     /// Dense hits are the case the current one has to survive: with a dozen matches in
     /// one paragraph, every `Enter` has to move the mark drawn in the focus colour -- and
     /// the count beside the box -- rather than leave the same band current. They all
@@ -16858,7 +16993,8 @@ mod tests {
                 assert!(!page.wide_regions.is_empty(), "the narrow viewport must allow panning");
                 assert!(left < 30.0, "overflow must not waste the left margin: {left}");
                 for region in &page.wide_regions {
-                    assert!((region.content_w - region.w - (right - width)).abs() < 1.0);
+                    let edge = reading_right(width) - WIDE_CONTROL_SIZE * scale_of(DPI);
+                    assert!((region.content_w - region.w - (right - edge)).abs() < 1.0);
                 }
             }
         }
@@ -19769,8 +19905,7 @@ mod tests {
     /// the window holds whole -- squeezed back onto the page, or absorbed by the
     /// margins -- owns none: panning it would only slide a fully visible table
     /// off its design. And the one that owns a region pans exactly its hidden
-    /// width, so at the end of the travel its right edge sits flush with the
-    /// window's, not a step into the margin past it.
+    /// width, so at the end of the travel its right edge sits beside the controls.
     #[test]
     fn a_region_exists_only_for_a_grid_the_window_cannot_hold() {
         let Ok(mut font) = FontEngine::new() else { return };
@@ -19790,7 +19925,8 @@ mod tests {
         assert!(!page.wide_regions.is_empty(), "a grid past the window's edge registered no region");
         for r in &page.wide_regions {
             assert!(r.x + r.content_w > 700.0 + 0.5, "a region whose ink the window already holds: {r:?}");
-            let hidden = r.x + r.content_w - 700.0;
+            let last_visible = reading_right(700.0) - WIDE_CONTROL_SIZE * scale_of(DPI);
+            let hidden = r.x + r.content_w - last_visible;
             assert!(
                 (r.content_w - r.w - hidden).abs() < 0.5,
                 "the pan travels past the hidden ink: {r:?}"
