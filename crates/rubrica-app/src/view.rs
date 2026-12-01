@@ -13296,18 +13296,16 @@ fn layout_table(
         // reading-order check reads that as a page out of order. Gathered here and
         // spliced in below, sorted by where they stand.
         let band_at = ops.len();
+        let row_sel = sel.len();
         let mut row_bands: Vec<(Pt, Pt, Pt, Pt, ColorRole)> = Vec::new();
-        // Measure each visual line across all cells. A tall formula or a different
-        // script changes the common baseline without shifting just one column.
-        let mut metrics: Vec<(Pt, Pt, usize)> = Vec::new();
-        let layouts: Vec<_> = cells.iter().zip(&widths).enumerate().map(|(i, (cell, &width))| {
+        let normal_height = size * leading;
+        // Align the first baselines across the row. Each cell's following lines
+        // use their own metrics, so a fraction only opens space in its own cell.
+        let layouts: Vec<_> = cells.iter().zip(&widths).map(|(cell, &width)| {
             let _paragraph = font.begin_paragraph(&cell.text);
             let (para, plan) = set_cell(font, cell, &spacing, inner_of(width));
-            for (j, line) in plan.lines.iter().enumerate() {
-                if j == metrics.len() {
-                    metrics.push((0.0, 0.0, i));
-                }
-                let (ascent, descent, _) = &mut metrics[j];
+            let metrics: Vec<_> = plan.lines.iter().map(|line| {
+                let (mut ascent, mut descent) = (0.0_f32, 0.0_f32);
                 let nodes = para.items[line.items.clone()].iter().filter_map(|it| match *it {
                     Item::Box { node } => Some(node),
                     _ => None,
@@ -13320,8 +13318,8 @@ fn layout_table(
                     }
                     let st = &styles[node.style.0 as usize];
                     if let Some(object) = st.object {
-                        *ascent = ascent.max(object.ascent);
-                        *descent = descent.max(object.descent);
+                        ascent = ascent.max(object.ascent);
+                        descent = descent.max(object.descent);
                     } else {
                         let (text, range) = if hyphen {
                             (HYPHEN, HYPHEN_RANGE)
@@ -13329,30 +13327,26 @@ fn layout_table(
                             (cell.text.as_str(), node.text.clone())
                         };
                         for run in font.shape_runs(text, range, &st.face, st.size, st.tracking) {
-                            *ascent = ascent.max(run.ascent + st.raise);
-                            *descent = descent.max(run.descent - st.raise);
+                            ascent = ascent.max(run.ascent + st.raise);
+                            descent = descent.max(run.descent - st.raise);
                         }
                     }
                 }
-            }
-            (para, plan)
+                let natural = ascent + descent;
+                let padding = (normal_height.max(natural * 1.02) - natural) * 0.5;
+                (ascent + padding, descent + padding)
+            }).collect();
+            (para, plan, metrics)
         }).collect();
-        if metrics.is_empty() {
-            metrics.push((0.0, 0.0, 0));
-        }
-        let mut next_top = top + row_pad;
-        let lines: Vec<_> = metrics.into_iter().map(|(ascent, descent, first_col)| {
-            let natural = ascent + descent;
-            let height = (size * leading).max(natural * 1.02);
-            let baseline = next_top + (height - natural) * 0.5 + ascent;
-            let line = (next_top, baseline, height, first_col);
-            next_top += height;
-            line
-        }).collect();
-        let row_h = next_top - top + row_pad;
+        let first_before = layouts.iter().filter_map(|(_, _, lines)| lines.first()).map(|line| line.0)
+            .fold(normal_height * 0.5, Pt::max);
+        let row_h = row_pad * 2.0 + layouts.iter().filter_map(|(_, _, lines)| {
+            let (_, first_after) = *lines.first()?;
+            Some(first_before + first_after + lines[1..].iter().map(|(above, below)| above + below).sum::<Pt>())
+        }).fold(normal_height, Pt::max);
 
         let mut x = left;
-        for (i, (c, (para, plan))) in cells.iter().zip(&layouts).enumerate() {
+        for (i, (c, (para, plan, metrics))) in cells.iter().zip(&layouts).enumerate() {
             let inner = inner_of(widths[i]);
             // The cell as a spreadsheet reads it: the whole of its column by the whole of
             // its row, not the ink's own extent, so a click in the empty half of a short
@@ -13373,10 +13367,14 @@ fn layout_table(
             // A cell is its own piece of text to copy: two of them that sit side by
             // side are columns, so the one on the right is a tab away from the last.
             let mut consumed = 0usize;
+            let mut ly = top + row_pad;
             let bidi = rubrica_type::BidiInfo::new(&c.text, None);
             let placer = rubrica_type::LinePlacer::new(&bidi);
             for (j, line) in plan.lines.iter().enumerate() {
-                let (ly, baseline, line_h, first_col) = lines[j];
+                let (above, below) = metrics[j];
+                let above = if j == 0 { first_before } else { above };
+                let baseline = ly + above;
+                let line_h = above + below;
                 let placed = placer.place_line(para, line);
                 if line.hyphen.is_some() {
                     hyphens.breaks += 1;
@@ -13635,23 +13633,10 @@ fn layout_table(
                 }
                 emit_hots(hots, &c.actions, &hit, ctx, ly, line_h);
                 marks.sort_unstable_by_key(|m| m.0);
-                let join = if first_col == i {
-                    // The first cell of a line the row has reached: a new line of the
-                    // grid. The header's own first line is a paragraph away from
-                    // whatever precedes the table.
-                    if head && j == 0 {
-                        Join::Blank
-                    } else {
-                        Join::Newline
-                    }
-                } else {
-                    // Another cell on the same line: a column away from the last.
-                    Join::Tab
-                };
                 let start = consumed;
                 if let Some(mut l) = mark_line(
                     &c.text,
-                    Band { top: ly, h: line_h, k, join },
+                    Band { top: ly, h: line_h, k, join: Join::None },
                     &segs,
                     &marks,
                     &mut consumed,
@@ -13660,8 +13645,22 @@ fn layout_table(
                     source_line(&mut l, &c.text, start, &c.sources, 0);
                     sel.push(l);
                 }
+                ly += line_h;
             }
             x += widths[i];
+        }
+        let row_lines = &mut sel[row_sel..];
+        row_lines.sort_by(|a, b| a.y.total_cmp(&b.y).then_with(|| {
+            a.xs.first().unwrap_or(&0.0).total_cmp(b.xs.first().unwrap_or(&0.0))
+        }));
+        let mut previous_y = None;
+        for line in row_lines {
+            line.join = match previous_y {
+                None if head => Join::Blank,
+                Some(y) if y == line.y => Join::Tab,
+                _ => Join::Newline,
+            };
+            previous_y = Some(line.y);
         }
         // In at the top, where nothing precedes them but the line they stand on, and
         // in the order they stand in: a band from a wrapped cell's second line must
@@ -19428,7 +19427,7 @@ mod tests {
         let time = page.sel.iter().find(|l| selected_text(l) == "10:10–10:50 自主练习").unwrap();
         let notes = page.sel.iter().find(|l| selected_text(l).starts_with("先复习")).unwrap();
         let wrapped = page.sel.iter().find(|l| l.y > notes.y && l.y < time.y + page.cells[2].h).unwrap();
-        assert_eq!((time.y, time.h), (notes.y, notes.h));
+        assert_eq!(time.y, notes.y);
         assert_eq!(wrapped.xs[0], notes.xs[0]);
 
         let baseline = |start: &str| {
@@ -19437,6 +19436,7 @@ mod tests {
                 _ => None,
             }).next().unwrap().baseline
         };
+        assert_eq!(baseline("10:10"), baseline("先"));
         assert_eq!(baseline("14:00"), baseline("公"));
         let formula_time = page.sel.iter().find(|l| selected_text(l) == "14:00").unwrap();
         assert!(formula_time.h > time.h, "the fraction needs vertical room");
@@ -19466,6 +19466,21 @@ mod tests {
         let mut objects = Objects::new(None, None, &mut math, &mut diagrams);
         let page = build_ops(&mut font, &Theme::default(), &doc, 400.0, 96.0, &mut objects, None);
         assert!(page.sel.iter().any(|line| line.chars.iter().collect::<String>().contains("14:00–14:40")));
+    }
+
+    #[test]
+    fn tall_cell_formulas_do_not_open_gaps_in_neighbouring_prose() {
+        let long = "同一格里的说明文字需要自然地换成好几行，后续行和第一行应当保持平常的间距。";
+        let doc = Document::parse(&format!("| Steps | Math |\n| --- | --- |\n| {long} | $\\frac{{1}}{{\\frac{{2}}{{x^2+1}}}}$ |\n"));
+        let mut font = FontEngine::new().expect("DirectWrite");
+        let mut math = MathStore::new();
+        let mut diagrams = DiagramStore::new();
+        let mut objects = Objects::new(None, None, &mut math, &mut diagrams);
+        let page = build_ops(&mut font, &Theme::default(), &doc, 400.0, 96.0, &mut objects, None);
+        let prose: Vec<_> = page.sel.iter().filter(|line| line.chars.iter().any(|&c| cjk_char(c))).collect();
+        assert!(prose.len() >= 3);
+        let leading = prose[2].y - prose[1].y;
+        assert!(prose[1].y - prose[0].y <= leading + 8.0);
     }
 
     #[test]
