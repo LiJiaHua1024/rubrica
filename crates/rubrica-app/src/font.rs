@@ -32,6 +32,7 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_GLYPH_METRICS, DWRITE_GLYPH_OFFSET, DWRITE_SCRIPT_ANALYSIS,
     DWRITE_SHAPING_GLYPH_PROPERTIES,
     DWRITE_SHAPING_TEXT_PROPERTIES, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+    DWRITE_WORD_WRAPPING_NO_WRAP,
     DWriteCreateFactory,
     IDWriteFactory, IDWriteFontCollection, IDWriteFont, IDWriteFontFace, IDWriteFontFile,
     IDWriteTextAnalyzer, IDWriteTextFormat, IDWriteTextLayout,
@@ -856,6 +857,7 @@ impl FontEngine {
                 size * 2.0,
             ).ok()?;
             layout.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING).ok()?;
+            layout.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP).ok()?;
             let sign = factory.CreateEllipsisTrimmingSign(&format).ok()?;
             let trimming = DWRITE_TRIMMING {
                 granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,

@@ -2231,6 +2231,8 @@ pub struct View {
     tree_visible: bool,
     tree_width: f32,
     tree_dragging: bool,
+    tree_first_row: usize,
+    tree_wheel_rows: f32,
     /// What the file behind the page looked like when this text was read out of it: how
     /// long it was, and when it was last written. See [`Stamp`] and `WM_TIMER`.
     stamp: Option<Stamp>,
@@ -4173,6 +4175,8 @@ fn new_view(
         tree_visible: false,
         tree_width: 220.0,
         tree_dragging: false,
+        tree_first_row: 0,
+        tree_wheel_rows: 0.0,
         stamp: None,
         history: History::default(),
         dragging: false,
@@ -5650,10 +5654,19 @@ impl View {
                 if self.zoom_viewer(ticks, hwnd) {
                     return LRESULT(0);
                 }
+                let mut pt = POINT { x: lp.0 as i16 as i32, y: (lp.0 >> 16) as i16 as i32 };
+                let _ = ScreenToClient(hwnd, &mut pt);
+                if self.tree_visible
+                    && (0.0..self.tree_width).contains(&(pt.x as f32))
+                    && (top_bar_height(self.dpi)..self.content_bottom()).contains(&(pt.y as f32))
+                    && !held(VK_CONTROL)
+                {
+                    if self.scroll_tree(ticks) {
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                    return LRESULT(0);
+                }
                 if held(VK_SHIFT) {
-                    let mut pt = POINT::default();
-                    let _ = GetCursorPos(&mut pt);
-                    let _ = ScreenToClient(hwnd, &mut pt);
                     // The region under the pointer, or none of them: setting the answer
                     // either way is what makes the region being panned follow the
                     // pointer. Left as it was, a reader who panned a table and then
@@ -11073,19 +11086,37 @@ impl View {
     /// Where the panel's rows begin: under the top bar and under the search box, which
     /// sits in the panel's own top rather than over the page.
     fn tree_row_top(&self) -> f32 {
-        top_bar_height(self.dpi) + TREE_SEARCH_H
+        let line = self.theme.base * FIND_TEXT * scale_of(self.dpi);
+        let (_, y, _, h) = tree_search_box(self.tree_width, line, self.dpi);
+        (y + h) as f32 + 6.0 * unit_px(self.dpi)
+    }
+
+    fn tree_rows(&self) -> std::ops::Range<usize> {
+        let height = (self.content_bottom() - self.tree_row_top()).max(0.0);
+        let capacity = (height / (TREE_ROW_H * unit_px(self.dpi))).floor() as usize;
+        let start = self.tree_first_row.min(self.tree.len().saturating_sub(capacity));
+        start..(start + capacity).min(self.tree.len())
+    }
+
+    fn scroll_tree(&mut self, ticks: f32) -> bool {
+        let rows = self.tree_rows();
+        self.tree_wheel_rows -= ticks / 40.0;
+        let step = self.tree_wheel_rows.trunc() as isize;
+        self.tree_wheel_rows -= step as f32;
+        self.tree_first_row = rows.start.saturating_add_signed(step)
+            .min(self.tree.len().saturating_sub(rows.len()));
+        self.tree_first_row != rows.start
     }
 
     fn tree_at(&self, x: f32, y: f32) -> Option<usize> {
-        if !self.tree_visible || x >= self.tree_width || y < self.tree_row_top() { return None; }
-        let row = ((y - self.tree_row_top() - 6.0) / TREE_ROW_H).floor();
-        // Only a row the panel has drawn is a row a click can hit. The surface is
-        // clipped to the viewport, so a list longer than the window is cut off
-        // without the rows behind it going anywhere -- and a click in the empty
-        // space below the last drawn row used to open a document that is not on
-        // the screen at all.
-        let rows = ((self.content_bottom() - self.tree_row_top() - 6.0) / TREE_ROW_H).ceil();
-        (row >= 0.0).then_some(row as usize).filter(|row| *row < self.tree.len() && *row < rows as usize)
+        if !self.tree_visible
+            || !(0.0..self.tree_width).contains(&x)
+            || !(self.tree_row_top()..self.content_bottom()).contains(&y)
+        {
+            return None;
+        }
+        let row = ((y - self.tree_row_top()) / (TREE_ROW_H * unit_px(self.dpi))) as usize;
+        self.tree_rows().nth(row)
     }
 
     unsafe fn draw_tree_panel(&mut self, target: &ID2D1RenderTarget) {
@@ -11096,18 +11127,29 @@ impl View {
             let rect = D2D_RECT_F { left: 0.0, top: top_bar_height(self.dpi), right: self.tree_width, bottom: self.client_h };
             target.FillRectangle(&rect, brush);
         }
-        if self.tab_format.is_none() {
-            self.tab_format = self.font.text_format("Segoe UI", 11.0).ok();
-        }
-        let entries = self.tree.clone();
-        let format = self.tab_format.clone();
-        for (i, entry) in entries.iter().enumerate() {
-            let top = self.tree_row_top() + 6.0 + i as f32 * TREE_ROW_H;
-            let rect = D2D_RECT_F { left: 8.0 + entry.depth as f32 * 12.0, top, right: self.tree_width - 6.0, bottom: top + TREE_ROW_H - 2.0 };
-            if let (Some(format), Some(brush)) = (format.as_ref(), muted.as_ref()) {
-                let text = utf16(&entry.name);
-                target.DrawText(&text, format, &rect, brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+        let Some(ink) = muted.as_ref() else { return };
+        let scale = unit_px(self.dpi);
+        let top = self.tree_row_top();
+        let row_h = TREE_ROW_H * scale;
+        let rows = self.tree_rows();
+        for (i, entry) in self.tree[rows.clone()].iter().enumerate() {
+            let left = (8.0 + entry.depth as f32 * 12.0) * scale;
+            let room = (self.tree_width - left - 10.0 * scale).max(0.0);
+            if room > 0.0 {
+                if let Some((layout, _, box_h)) = self.font.ui_label(&entry.name, "Segoe UI", 12.0 * scale, room) {
+                    let y = top + i as f32 * row_h + (row_h - box_h) * 0.5;
+                    target.DrawTextLayout(Vector2::new(left, y), &layout, ink, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                }
             }
+        }
+        if !rows.is_empty() && rows.len() < self.tree.len() {
+            let track = rows.len() as f32 * row_h;
+            let thumb = (track * rows.len() as f32 / self.tree.len() as f32).max(10.0 * scale);
+            let y = top + (track - thumb) * rows.start as f32 / (self.tree.len() - rows.len()) as f32;
+            let right = self.tree_width - 3.0 * scale;
+            target.FillRectangle(&D2D_RECT_F {
+                left: right - 2.0 * scale, top: y, right, bottom: y + thumb,
+            }, ink);
         }
     }
 
@@ -11897,6 +11939,8 @@ impl View {
     fn apply_tree_query(&mut self) {
         let query = tree::Query::of(&self.tree_query);
         self.tree = tree::filtered(&self.tree_all, &query);
+        self.tree_first_row = 0;
+        self.tree_wheel_rows = 0.0;
     }
 
     /// List a folder in the panel and make it the folder the panel is showing.
@@ -16335,6 +16379,37 @@ mod tests {
     use super::*;
 
     struct ResizeView(Box<View>);
+
+    #[test]
+    fn the_workspace_tree_scrolls_to_the_last_row_and_hits_only_visible_entries() {
+        let mut window = ResizeView::new("# Document");
+        let view = &mut window.0;
+        view.tree_visible = true;
+        view.client_h = 430.0;
+        view.dpi = 144.0;
+        view.tree_all = (0..35).map(|i| TreeEntry {
+            name: format!("自学笔记长文件名第{i}章.md"),
+            path: format!("chapter-{i}.md").into(),
+            depth: 0,
+            kind: TreeEntryKind::Document,
+        }).collect();
+        view.apply_tree_query();
+        let y = view.tree_row_top() + 1.0;
+        assert_eq!(view.tree_at(15.0, y), Some(0));
+        assert!(view.scroll_tree(-120.0));
+        assert_eq!(view.tree_at(15.0, y), Some(3));
+        assert!(view.scroll_tree(-12_000.0));
+        assert_eq!(view.tree_rows().end, view.tree.len());
+        assert_eq!(view.tree_at(15.0, view.content_bottom()), None);
+        view.apply_tree_query();
+        assert_eq!(view.tree_at(15.0, y), Some(0));
+
+        let (layout, width, _) = view.font.ui_label(&view.tree[0].name, "Segoe UI", 18.0, 90.0).unwrap();
+        let mut metrics = windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_METRICS::default();
+        unsafe { layout.GetMetrics(&mut metrics).unwrap() };
+        assert_eq!(metrics.lineCount, 1);
+        assert!(width <= 90.0);
+    }
 
     impl ResizeView {
         fn new(source: &str) -> Self {
