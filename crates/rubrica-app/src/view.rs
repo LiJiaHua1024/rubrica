@@ -13203,7 +13203,7 @@ fn layout_table(
         // so the ink would land on the neighbour to the right. Break instead.
         opts.tight_box = true;
         opts.hanging_punctuation = 0.0;
-        typeset(&c.text, spacing, c.base, &c.spans, &opts, font)
+        rubrica_type::typeset_fitting(&c.text, spacing, c.base, &c.spans, &Hyphenation::NONE, &opts, font)
     }
 
     let inner_of = |w: Pt| (w - pad * 2.0).max(0.0);
@@ -13213,6 +13213,7 @@ fn layout_table(
     // And the narrowest each column may be squeezed: the widest run of content no
     // break splits in any of its cells, padding included.
     let mut fragments = vec![0.0f32; cols];
+    let soft_fragment_cap = (column * 0.4).clamp(size * 7.0, size * 12.0);
     let mut measure = |widths: &mut Vec<f32>, fragments: &mut Vec<f32>, cells: &[PreparedCell]| {
         for (i, c) in cells.iter().enumerate().take(cols) {
             let (para, _) = typeset(
@@ -13242,11 +13243,18 @@ fn layout_table(
                     }
                 }
             }
-            // Squeezed below this the column holds a word no break can cut, which
-            // leaves the solver no break to take at all.
             let fragment = para.widest_fragment();
-            widths[i] = widths[i].max(widest.max(run) + pad * 2.0);
-            fragments[i] = fragments[i].max(fragment + pad * 2.0);
+            let can_wrap = para.nodes.iter().any(|node| {
+                node.is_text() && node.advance > soft_fragment_cap
+                    && c.text[node.text.clone()].chars().filter(|ch| ch.is_alphanumeric()).take(2).count() == 2
+            });
+            let object_width = para.nodes.iter().filter(|node| !node.is_text())
+                .map(|node| node.advance).fold(0.0, Pt::max);
+            let floor = if can_wrap { fragment.min(soft_fragment_cap).max(object_width) } else { fragment };
+            // A long identifier can wrap inside its own cell. Its excess width
+            // should not take space away from neighbouring prose columns.
+            widths[i] = widths[i].max(widest.max(run) - (fragment - floor) + pad * 2.0);
+            fragments[i] = fragments[i].max(floor + pad * 2.0);
         }
     };
     measure(&mut widths, &mut fragments, &t.head);
@@ -13268,7 +13276,7 @@ fn layout_table(
             let floors = if preferred.iter().sum::<Pt>() <= column { &preferred } else { &floors };
             total = squeeze_grid(&mut widths, floors, column);
         } else if total > wide_limit {
-            total = squeeze_grid(&mut widths, &floors, column);
+            total = squeeze_grid(&mut widths, &floors, wide_limit.max(column));
         }
     }
 
@@ -16634,7 +16642,7 @@ mod tests {
 
     #[test]
     fn search_scrolls_a_wide_table_horizontally_to_the_hit() {
-        let source = "| A | B | C |\n| --- | --- | --- |\n| `secondOrderConstraintCoefficient` | `integratorPrecisionToleranceConstant` | needle |\n";
+        let source = "| A | B | C | D |\n| --- | --- | --- | --- |\n| `secondOrderConstraintCoefficient` | `integratorPrecisionToleranceConstant` | `additionalCalibrationCoefficient` | needle |\n";
         let mut window = ResizeView::new(source);
         window.resize(400, 500);
         window.0.relayout();
@@ -16648,7 +16656,7 @@ mod tests {
 
     #[test]
     fn clicks_in_a_panned_table_reach_the_drawn_cell() {
-        let source = "| A | B | C |\n| --- | --- | --- |\n| `secondOrderConstraintCoefficient` | `integratorPrecisionToleranceConstant` | needle |\n";
+        let source = "| A | B | C | D |\n| --- | --- | --- | --- |\n| `secondOrderConstraintCoefficient` | `integratorPrecisionToleranceConstant` | `additionalCalibrationCoefficient` | needle |\n";
         let mut window = ResizeView::new(source);
         window.resize(400, 500);
         window.0.relayout();
@@ -16658,7 +16666,7 @@ mod tests {
         let (x, y) = (cell.x + cell.w * 0.5, cell.y + cell.h * 0.5);
         let (cx, cy) = view.client_point(x + view.shift_at(x, y), y).unwrap();
         assert!(cx < view.client_w);
-        assert_eq!(view.cell_under(cx, cy), Some((0, 1, 2)));
+        assert_eq!(view.cell_under(cx, cy), Some((0, 1, 3)));
     }
 
     /// Dense hits are the case the current one has to survive: with a dozen matches in
@@ -19431,6 +19439,21 @@ mod tests {
         assert_eq!(baseline("14:00"), baseline("公"));
         let formula_time = page.sel.iter().find(|l| selected_text(l) == "14:00").unwrap();
         assert!(formula_time.h > time.h, "the fraction needs vertical room");
+    }
+
+    #[test]
+    fn a_long_table_identifier_leaves_room_for_the_prose_column() {
+        let doc = Document::parse("| 时间 | 方法 | 备注 |\n| --- | --- | --- |\n| 周二 | 从综合题里挑两个易错点，核对失分的原因。 | `kinematicConstraintCorrectionDataForFinalProblemSet` |\n");
+        let mut font = FontEngine::new().expect("DirectWrite");
+        let mut math = MathStore::new();
+        let mut diagrams = DiagramStore::new();
+        let mut objects = Objects::new(None, None, &mut math, &mut diagrams);
+        let page = build_ops(&mut font, &Theme::default(), &doc, 560.0, 96.0, &mut objects, None);
+        let prose = &page.cells[4];
+        let code = &page.cells[5];
+        assert!(prose.w >= 130.0, "prose width: {}", prose.w);
+        assert!(code.w < 300.0, "code width: {}", code.w);
+        assert!(page.wide_regions.is_empty());
     }
 
     #[test]
