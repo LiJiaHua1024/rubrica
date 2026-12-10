@@ -2641,6 +2641,192 @@ pub fn preset_display_name(lang: Language, name: &str) -> String {
     }
 }
 
+/// The display name for a colour theme in the menu. Built-ins are translated into the
+/// interface language while keeping canonical English names for CLI, TOML and registry;
+/// any user-defined theme name passes through unchanged.
+pub fn theme_display_name(lang: Language, name: &str) -> String {
+    let translated = match (lang, name) {
+        (Language::EnUs, "Default Light") => "Default Light",
+        (Language::EnUs, "Default Dark") => "Default Dark",
+        (Language::EnUs, "Sepia") => "Sepia",
+        (Language::EnUs, "Yellow") => "Yellow",
+        (Language::EnUs, "Green") => "Green",
+        (Language::EnUs, "Blue") => "Blue",
+        (Language::EnUs, "Gray") => "Gray",
+        (Language::EnUs, "Rose") => "Rose",
+        (Language::EnUs, "Warm Dark") => "Warm Dark",
+        (Language::EnUs, "Green Dark") => "Green Dark",
+        (Language::EnUs, "Night") => "Night",
+        (Language::EnUs, "Mono Light") => "Mono Light",
+        (Language::EnUs, "Mono Dark") => "Mono Dark",
+        (Language::EnUs, "Solarized Light") => "Solarized Light",
+        (Language::EnUs, "Solarized Dark") => "Solarized Dark",
+
+        (Language::ZhCn, "Default Light") => "默认浅色",
+        (Language::ZhCn, "Default Dark") => "默认深色",
+        (Language::ZhCn, "Sepia") => "羊皮纸",
+        (Language::ZhCn, "Yellow") => "浅黄",
+        (Language::ZhCn, "Green") => "浅绿",
+        (Language::ZhCn, "Blue") => "浅蓝",
+        (Language::ZhCn, "Gray") => "浅灰",
+        (Language::ZhCn, "Rose") => "浅粉",
+        (Language::ZhCn, "Warm Dark") => "暖褐",
+        (Language::ZhCn, "Green Dark") => "墨绿",
+        (Language::ZhCn, "Night") => "夜读",
+        (Language::ZhCn, "Mono Light") => "黑白浅色",
+        (Language::ZhCn, "Mono Dark") => "黑白深色",
+        (Language::ZhCn, "Solarized Light") => "Solarized 浅色",
+        (Language::ZhCn, "Solarized Dark") => "Solarized 深色",
+
+        (Language::ZhTw, "Default Light") => "預設淺色",
+        (Language::ZhTw, "Default Dark") => "預設深色",
+        (Language::ZhTw, "Sepia") => "羊皮紙",
+        (Language::ZhTw, "Yellow") => "淺黃",
+        (Language::ZhTw, "Green") => "淺綠",
+        (Language::ZhTw, "Blue") => "淺藍",
+        (Language::ZhTw, "Gray") => "淺灰",
+        (Language::ZhTw, "Rose") => "淺粉",
+        (Language::ZhTw, "Warm Dark") => "暖褐",
+        (Language::ZhTw, "Green Dark") => "墨綠",
+        (Language::ZhTw, "Night") => "夜讀",
+        (Language::ZhTw, "Mono Light") => "黑白淺色",
+        (Language::ZhTw, "Mono Dark") => "黑白深色",
+        (Language::ZhTw, "Solarized Light") => "Solarized 淺色",
+        (Language::ZhTw, "Solarized Dark") => "Solarized 深色",
+
+        (Language::JaJp, "Default Light") => "標準ライト",
+        (Language::JaJp, "Default Dark") => "標準ダーク",
+        (Language::JaJp, "Sepia") => "セピア",
+        (Language::JaJp, "Yellow") => "ライトイエロー",
+        (Language::JaJp, "Green") => "ライトグリーン",
+        (Language::JaJp, "Blue") => "ライトブルー",
+        (Language::JaJp, "Gray") => "ライトグレー",
+        (Language::JaJp, "Rose") => "ローズ",
+        (Language::JaJp, "Warm Dark") => "ウォームダーク",
+        (Language::JaJp, "Green Dark") => "グリーンダーク",
+        (Language::JaJp, "Night") => "ナイト",
+        (Language::JaJp, "Mono Light") => "モノクロライト",
+        (Language::JaJp, "Mono Dark") => "モノクロダーク",
+        (Language::JaJp, "Solarized Light") => "Solarized ライト",
+        (Language::JaJp, "Solarized Dark") => "Solarized ダーク",
+
+        (Language::KoKr, "Default Light") => "기본 라이트",
+        (Language::KoKr, "Default Dark") => "기본 다크",
+        (Language::KoKr, "Sepia") => "세피아",
+        (Language::KoKr, "Yellow") => "연노랑",
+        (Language::KoKr, "Green") => "연초록",
+        (Language::KoKr, "Blue") => "연파랑",
+        (Language::KoKr, "Gray") => "연회색",
+        (Language::KoKr, "Rose") => "로즈",
+        (Language::KoKr, "Warm Dark") => "따뜻한 다크",
+        (Language::KoKr, "Green Dark") => "짙은 초록",
+        (Language::KoKr, "Night") => "야간",
+        (Language::KoKr, "Mono Light") => "모노 라이트",
+        (Language::KoKr, "Mono Dark") => "모노 다크",
+        (Language::KoKr, "Solarized Light") => "Solarized 라이트",
+        (Language::KoKr, "Solarized Dark") => "Solarized 다크",
+
+        (Language::FrFr, "Default Light") => "Clair par défaut",
+        (Language::FrFr, "Default Dark") => "Sombre par défaut",
+        (Language::FrFr, "Sepia") => "Sépia",
+        (Language::FrFr, "Yellow") => "Jaune pâle",
+        (Language::FrFr, "Green") => "Vert pâle",
+        (Language::FrFr, "Blue") => "Bleu pâle",
+        (Language::FrFr, "Gray") => "Gris clair",
+        (Language::FrFr, "Rose") => "Rose pâle",
+        (Language::FrFr, "Warm Dark") => "Sombre chaud",
+        (Language::FrFr, "Green Dark") => "Vert sombre",
+        (Language::FrFr, "Night") => "Nuit",
+        (Language::FrFr, "Mono Light") => "Mono clair",
+        (Language::FrFr, "Mono Dark") => "Mono sombre",
+        (Language::FrFr, "Solarized Light") => "Solarized clair",
+        (Language::FrFr, "Solarized Dark") => "Solarized sombre",
+
+        (Language::DeDe, "Default Light") => "Standard Hell",
+        (Language::DeDe, "Default Dark") => "Standard Dunkel",
+        (Language::DeDe, "Sepia") => "Sepia",
+        (Language::DeDe, "Yellow") => "Hellgelb",
+        (Language::DeDe, "Green") => "Hellgrün",
+        (Language::DeDe, "Blue") => "Hellblau",
+        (Language::DeDe, "Gray") => "Hellgrau",
+        (Language::DeDe, "Rose") => "Rosé",
+        (Language::DeDe, "Warm Dark") => "Warmes Dunkel",
+        (Language::DeDe, "Green Dark") => "Dunkelgrün",
+        (Language::DeDe, "Night") => "Nacht",
+        (Language::DeDe, "Mono Light") => "Mono Hell",
+        (Language::DeDe, "Mono Dark") => "Mono Dunkel",
+        (Language::DeDe, "Solarized Light") => "Solarized Hell",
+        (Language::DeDe, "Solarized Dark") => "Solarized Dunkel",
+
+        (Language::EsEs, "Default Light") => "Claro predeterminado",
+        (Language::EsEs, "Default Dark") => "Oscuro predeterminado",
+        (Language::EsEs, "Sepia") => "Sepia",
+        (Language::EsEs, "Yellow") => "Amarillo claro",
+        (Language::EsEs, "Green") => "Verde claro",
+        (Language::EsEs, "Blue") => "Azul claro",
+        (Language::EsEs, "Gray") => "Gris claro",
+        (Language::EsEs, "Rose") => "Rosa claro",
+        (Language::EsEs, "Warm Dark") => "Oscuro cálido",
+        (Language::EsEs, "Green Dark") => "Verde oscuro",
+        (Language::EsEs, "Night") => "Noche",
+        (Language::EsEs, "Mono Light") => "Mono claro",
+        (Language::EsEs, "Mono Dark") => "Mono oscuro",
+        (Language::EsEs, "Solarized Light") => "Solarized claro",
+        (Language::EsEs, "Solarized Dark") => "Solarized oscuro",
+
+        (Language::RuRu, "Default Light") => "Светлая по умолчанию",
+        (Language::RuRu, "Default Dark") => "Тёмная по умолчанию",
+        (Language::RuRu, "Sepia") => "Сепия",
+        (Language::RuRu, "Yellow") => "Светло-жёлтая",
+        (Language::RuRu, "Green") => "Светло-зелёная",
+        (Language::RuRu, "Blue") => "Светло-синяя",
+        (Language::RuRu, "Gray") => "Светло-серая",
+        (Language::RuRu, "Rose") => "Розовая",
+        (Language::RuRu, "Warm Dark") => "Тёплая тёмная",
+        (Language::RuRu, "Green Dark") => "Тёмно-зелёная",
+        (Language::RuRu, "Night") => "Ночная",
+        (Language::RuRu, "Mono Light") => "Моно светлая",
+        (Language::RuRu, "Mono Dark") => "Моно тёмная",
+        (Language::RuRu, "Solarized Light") => "Solarized светлая",
+        (Language::RuRu, "Solarized Dark") => "Solarized тёмная",
+
+        (Language::ItIt, "Default Light") => "Chiaro predefinito",
+        (Language::ItIt, "Default Dark") => "Scuro predefinito",
+        (Language::ItIt, "Sepia") => "Seppia",
+        (Language::ItIt, "Yellow") => "Giallo chiaro",
+        (Language::ItIt, "Green") => "Verde chiaro",
+        (Language::ItIt, "Blue") => "Blu chiaro",
+        (Language::ItIt, "Gray") => "Grigio chiaro",
+        (Language::ItIt, "Rose") => "Rosa chiaro",
+        (Language::ItIt, "Warm Dark") => "Scuro caldo",
+        (Language::ItIt, "Green Dark") => "Verde scuro",
+        (Language::ItIt, "Night") => "Notte",
+        (Language::ItIt, "Mono Light") => "Mono chiaro",
+        (Language::ItIt, "Mono Dark") => "Mono scuro",
+        (Language::ItIt, "Solarized Light") => "Solarized chiaro",
+        (Language::ItIt, "Solarized Dark") => "Solarized scuro",
+
+        (Language::PtBr, "Default Light") => "Claro padrão",
+        (Language::PtBr, "Default Dark") => "Escuro padrão",
+        (Language::PtBr, "Sepia") => "Sépia",
+        (Language::PtBr, "Yellow") => "Amarelo claro",
+        (Language::PtBr, "Green") => "Verde claro",
+        (Language::PtBr, "Blue") => "Azul claro",
+        (Language::PtBr, "Gray") => "Cinza claro",
+        (Language::PtBr, "Rose") => "Rosa claro",
+        (Language::PtBr, "Warm Dark") => "Escuro quente",
+        (Language::PtBr, "Green Dark") => "Verde escuro",
+        (Language::PtBr, "Night") => "Noite",
+        (Language::PtBr, "Mono Light") => "Mono claro",
+        (Language::PtBr, "Mono Dark") => "Mono escuro",
+        (Language::PtBr, "Solarized Light") => "Solarized claro",
+        (Language::PtBr, "Solarized Dark") => "Solarized escuro",
+
+        (_, other) => other,
+    };
+    translated.to_string()
+}
+
 pub fn find_count(lang: Language, focus: usize, hits: usize) -> String {
     match hits {
         0 => t(lang, Key::FindNoMatch).to_string(),
@@ -2922,5 +3108,22 @@ mod tests {
             assert!(update_skipped(lang, "1.0.0-rc.1").contains("1.0.0-rc.1"));
             assert!(!update_no_channel(lang).is_empty());
         }
+    }
+
+    #[test]
+    fn every_language_names_every_built_in_theme() {
+        let built = crate::themes::built_ins();
+        for lang in Language::ALL {
+            for theme in &built {
+                let label = theme_display_name(lang, &theme.name);
+                assert!(!label.is_empty(), "{} in {}", theme.name, lang.code());
+                if lang == Language::EnUs {
+                    assert_eq!(label, theme.name);
+                }
+            }
+            assert_eq!(theme_display_name(lang, "My Custom"), "My Custom");
+        }
+        assert_eq!(theme_display_name(Language::ZhCn, "Green"), "浅绿");
+        assert_eq!(theme_display_name(Language::ZhCn, "Night"), "夜读");
     }
 }

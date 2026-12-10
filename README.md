@@ -65,7 +65,7 @@ Download `rubrica-windows-x64` from a run's Artifacts section. GitHub retains it
 A release is one archive:
 
 ```
-rubrica-v0.12.0-win-x64.zip
+rubrica-v0.13.0-win-x64.zip
   rubrica-app.exe          the reader
   install.ps1              one step: files, Start Menu shortcut, PATH, the uninstaller
   uninstall.ps1            removes exactly what install.ps1 created
@@ -112,27 +112,27 @@ rubrica-app --check-update --update-source .\channel.json  # or a file of your o
 ```
 
 ```
-current      : 0.12.0
-latest       : 0.12.1
+current      : 0.13.0
+latest       : 0.13.1
 has newer    : yes
 channel      : stable (pre-releases skipped)
 source       : ...\update-channel.json
 file channel : stable
 notes        : Fix a table rule that doubled on a continued header
 notes        : Faster start on a very large book
-url          : https://github.com/LiJiaHua1024/rubrica/releases/tag/v0.12.1
+url          : https://github.com/LiJiaHua1024/rubrica/releases/tag/v0.13.1
 ```
 
-The file is `{"version": "0.12.1", "channel": "stable", "notes": ["…"], "url": "…"}`, of which
+The file is `{"version": "0.13.1", "channel": "stable", "notes": ["…"], "url": "…"}`, of which
 only `version` is required. Versions are ordered by precedence rather than as strings, so
 `1.2.3-rc.1` is older than `1.2.3` and `1.2` is the same version as `1.2.0`. A candidate the
 channel skips is reported rather than offered:
 
 ```
-latest       : 0.12.1-rc.1
+latest       : 0.13.1-rc.1
 has newer    : no
 channel      : stable (pre-releases skipped)
-skipped      : 0.12.1-rc.1 is a pre-release, and this channel skips those
+skipped      : 0.13.1-rc.1 is a pre-release, and this channel skips those
 ```
 
 The same comparison is on the reader's menu: **Check for Updates** says what the check found,
@@ -396,11 +396,15 @@ page as it has always been set. Four more ship alongside them — `Mono Light` a
 Dark`, after the published palette of that name. Solarized's quiet inks are a step
 deeper than published and its selected tab a step further from the page, because the
 published pair is a low-contrast design and this reader holds every word on the page
-to a 4.5:1 bar; the hues are the homage, the depth is the bar.
+to a 4.5:1 bar; the hues are the homage, the depth is the bar. Nine reading tints
+follow them: `Sepia`, `Yellow`, `Green`, `Blue`, `Gray` and `Rose` for light pages,
+and `Warm Dark`, `Green Dark` and `Night` (a low-contrast black for dark rooms) for
+dark ones.
 
 The menu's **Colour theme** submenu is where a choice is made. It holds two slots,
 **Light theme** and **Dark theme**: each lists the themes of its own appearance with
-the one in use ticked, a pick is remembered across restarts, and choosing the built-in
+a colour swatch beside each entry (localized for built-ins in the interface language)
+and the active theme ticked, a pick is remembered across restarts, and choosing the built-in
 default is how a slot is emptied. `Ctrl+D` still moves between the two appearances. A
 remembered name that has gone missing — its file deleted, or replaced by a theme for
 the other appearance — falls back to the built-in default and its row says why, rather

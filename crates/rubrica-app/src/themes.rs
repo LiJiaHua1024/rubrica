@@ -1,4 +1,4 @@
-//! The reader's own colour themes: the files under `%APPDATA%\Rubrica\themes`, the six
+//! The reader's own colour themes: the files under `%APPDATA%\Rubrica\themes`, the fifteen
 //! built-ins every file is written against, and the two slots that remember what the
 //! reader chose for each appearance.
 //!
@@ -439,18 +439,245 @@ fn apply_chrome(p: &mut Palette, v: &[Option<Rgb>; 9]) {
     if let Some(c) = v[8] { p.divider = c; }
 }
 
-/// The six built-in themes, resolved. What a window draws with when nothing is chosen.
+/// The fifteen built-in themes, resolved. What a window draws with when nothing is chosen.
 pub fn built_ins() -> Vec<Resolved> {
     let layers = built_in_layers();
     (0..layers.len()).filter_map(|i| resolve(i, &layers).ok()).collect()
 }
 
 /// The built-in themes as layers, in the order the menu lists them: the default pair
-/// first, then the homage pairs.
+/// first, then the reading tints, then the homage pairs.
 fn built_in_layers() -> Vec<Theme> {
     vec![
         built_in(Appearance::Light, "Default Light", &[], &[]),
         built_in(Appearance::Dark, "Default Dark", &[], &[]),
+        // Reading tints: paper colours common in e-readers, each a full palette so
+        // the code panel, highlighter and tabs match the page.
+        built_in(
+            Appearance::Light,
+            "Sepia",
+            &[
+                ("bg", rgb(0xF4, 0xEC, 0xD8)),
+                ("text", rgb(0x43, 0x35, 0x2A)),
+                ("muted", rgb(0x65, 0x54, 0x3F)),
+                ("accent", rgb(0x8A, 0x4A, 0x12)),
+                ("code_bg", rgb(0xEA, 0xE0, 0xC8)),
+                ("page_surface", rgb(0xF8, 0xF1, 0xDF)),
+                ("page_shadow", rgb(0xA8, 0x97, 0x7A)),
+                ("on_accent", rgb(0xFF, 0xF8, 0xEC)),
+                ("keyword", rgb(0x6B, 0x2D, 0x70)),
+                ("string", rgb(0x75, 0x3A, 0x10)),
+                ("comment", rgb(0x5B, 0x52, 0x40)),
+                ("number", rgb(0x0E, 0x5A, 0x5F)),
+                ("ty", rgb(0x2E, 0x5A, 0x22)),
+                ("highlight", rgb(0xE6, 0xC7, 0x66)),
+            ],
+            &[
+                ("tab_strip", rgb(0xE8, 0xDE, 0xC6)),
+                ("tab_inactive", rgb(0xF0, 0xE7, 0xD1)),
+                ("tab_hover", rgb(0xE2, 0xD7, 0xBD)),
+            ],
+        ),
+        built_in(
+            Appearance::Light,
+            "Yellow",
+            &[
+                ("bg", rgb(0xF5, 0xEE, 0xCD)),
+                ("text", rgb(0x2E, 0x2A, 0x1E)),
+                ("muted", rgb(0x5A, 0x53, 0x3D)),
+                ("accent", rgb(0x1F, 0x4E, 0x8C)),
+                ("code_bg", rgb(0xEC, 0xE4, 0xBE)),
+                ("page_surface", rgb(0xFA, 0xF4, 0xD8)),
+                ("page_shadow", rgb(0xAB, 0xA2, 0x7C)),
+                ("on_accent", rgb(0xFF, 0xFF, 0xFF)),
+                ("keyword", rgb(0x6B, 0x2D, 0x70)),
+                ("string", rgb(0x7A, 0x3A, 0x12)),
+                ("comment", rgb(0x54, 0x50, 0x40)),
+                ("number", rgb(0x0E, 0x5A, 0x5F)),
+                ("ty", rgb(0x2E, 0x5A, 0x22)),
+                ("highlight", rgb(0xED, 0xBE, 0x7A)),
+            ],
+            &[
+                ("tab_strip", rgb(0xEA, 0xE2, 0xBC)),
+                ("tab_inactive", rgb(0xF1, 0xEA, 0xC6)),
+                ("tab_hover", rgb(0xE3, 0xDA, 0xB2)),
+            ],
+        ),
+        built_in(
+            Appearance::Light,
+            "Green",
+            &[
+                ("bg", rgb(0xCC, 0xE6, 0xCE)),
+                ("text", rgb(0x1E, 0x2B, 0x21)),
+                ("muted", rgb(0x43, 0x54, 0x46)),
+                ("accent", rgb(0x1D, 0x54, 0x86)),
+                ("code_bg", rgb(0xBE, 0xDB, 0xC1)),
+                ("page_surface", rgb(0xD3, 0xEB, 0xD5)),
+                ("page_shadow", rgb(0x8D, 0xA6, 0x90)),
+                ("on_accent", rgb(0xFF, 0xFF, 0xFF)),
+                ("keyword", rgb(0x5E, 0x27, 0x66)),
+                ("string", rgb(0x6B, 0x33, 0x0F)),
+                ("comment", rgb(0x3E, 0x4E, 0x41)),
+                ("number", rgb(0x0B, 0x4F, 0x54)),
+                ("ty", rgb(0x24, 0x50, 0x1B)),
+                ("highlight", rgb(0xE3, 0xCC, 0x5C)),
+            ],
+            &[
+                ("tab_strip", rgb(0xBF, 0xD9, 0xC2)),
+                ("tab_inactive", rgb(0xC6, 0xE0, 0xC9)),
+                ("tab_hover", rgb(0xB5, 0xD1, 0xB8)),
+            ],
+        ),
+        built_in(
+            Appearance::Light,
+            "Blue",
+            &[
+                ("bg", rgb(0xDC, 0xE7, 0xF2)),
+                ("text", rgb(0x1C, 0x27, 0x33)),
+                ("muted", rgb(0x47, 0x55, 0x66)),
+                ("accent", rgb(0x1B, 0x4F, 0x91)),
+                ("code_bg", rgb(0xCF, 0xDC, 0xEA)),
+                ("page_surface", rgb(0xE3, 0xED, 0xF7)),
+                ("page_shadow", rgb(0x8C, 0x9B, 0xAD)),
+                ("on_accent", rgb(0xFF, 0xFF, 0xFF)),
+                ("keyword", rgb(0x5E, 0x27, 0x66)),
+                ("string", rgb(0x6E, 0x35, 0x10)),
+                ("comment", rgb(0x41, 0x4E, 0x5C)),
+                ("number", rgb(0x0B, 0x50, 0x55)),
+                ("ty", rgb(0x25, 0x52, 0x1C)),
+                ("highlight", rgb(0xE8, 0xCC, 0x66)),
+            ],
+            &[
+                ("tab_strip", rgb(0xD0, 0xDC, 0xE9)),
+                ("tab_inactive", rgb(0xD8, 0xE3, 0xEF)),
+                ("tab_hover", rgb(0xC6, 0xD3, 0xE2)),
+            ],
+        ),
+        built_in(
+            Appearance::Light,
+            "Gray",
+            &[
+                ("bg", rgb(0xE5, 0xE5, 0xE2)),
+                ("text", rgb(0x22, 0x22, 0x22)),
+                ("muted", rgb(0x52, 0x52, 0x50)),
+                ("accent", rgb(0x2B, 0x4F, 0x7E)),
+                ("code_bg", rgb(0xD9, 0xD9, 0xD5)),
+                ("page_surface", rgb(0xEB, 0xEB, 0xE8)),
+                ("page_shadow", rgb(0x8A, 0x8A, 0x86)),
+                ("on_accent", rgb(0xFF, 0xFF, 0xFF)),
+                ("keyword", rgb(0x5E, 0x27, 0x66)),
+                ("string", rgb(0x6E, 0x35, 0x10)),
+                ("comment", rgb(0x46, 0x4A, 0x46)),
+                ("number", rgb(0x0B, 0x50, 0x55)),
+                ("ty", rgb(0x25, 0x52, 0x1C)),
+                ("highlight", rgb(0xE6, 0xCA, 0x5E)),
+            ],
+            &[
+                ("tab_strip", rgb(0xD9, 0xD9, 0xD6)),
+                ("tab_inactive", rgb(0xE0, 0xE0, 0xDD)),
+                ("tab_hover", rgb(0xCF, 0xCF, 0xCB)),
+            ],
+        ),
+        built_in(
+            Appearance::Light,
+            "Rose",
+            &[
+                ("bg", rgb(0xF4, 0xE4, 0xE4)),
+                ("text", rgb(0x2E, 0x22, 0x24)),
+                ("muted", rgb(0x5C, 0x48, 0x4B)),
+                ("accent", rgb(0x8C, 0x2F, 0x4A)),
+                ("code_bg", rgb(0xEB, 0xD8, 0xD9)),
+                ("page_surface", rgb(0xF8, 0xEA, 0xEA)),
+                ("page_shadow", rgb(0xA8, 0x8E, 0x90)),
+                ("on_accent", rgb(0xFF, 0xFF, 0xFF)),
+                ("keyword", rgb(0x5E, 0x27, 0x66)),
+                ("string", rgb(0x6E, 0x35, 0x10)),
+                ("comment", rgb(0x50, 0x45, 0x48)),
+                ("number", rgb(0x0B, 0x50, 0x55)),
+                ("ty", rgb(0x25, 0x52, 0x1C)),
+                ("highlight", rgb(0xE9, 0xC9, 0x64)),
+            ],
+            &[
+                ("tab_strip", rgb(0xEA, 0xD7, 0xD8)),
+                ("tab_inactive", rgb(0xF0, 0xDF, 0xE0)),
+                ("tab_hover", rgb(0xE2, 0xCC, 0xCD)),
+            ],
+        ),
+        built_in(
+            Appearance::Dark,
+            "Warm Dark",
+            &[
+                ("bg", rgb(0x23, 0x20, 0x1C)),
+                ("text", rgb(0xD8, 0xCD, 0xBE)),
+                ("muted", rgb(0xA3, 0x97, 0x85)),
+                ("accent", rgb(0xD9, 0xA3, 0x5B)),
+                ("code_bg", rgb(0x1B, 0x19, 0x15)),
+                ("page_surface", rgb(0x2A, 0x26, 0x22)),
+                ("page_shadow", rgb(0x05, 0x04, 0x03)),
+                ("on_accent", rgb(0x1E, 0x1A, 0x15)),
+                ("keyword", rgb(0xD3, 0xA6, 0xE0)),
+                ("string", rgb(0xE2, 0xB9, 0x8A)),
+                ("comment", rgb(0xA6, 0xA0, 0x8F)),
+                ("number", rgb(0x8F, 0xCF, 0xC4)),
+                ("ty", rgb(0xA9, 0xCF, 0x92)),
+                ("highlight", rgb(0x58, 0x4A, 0x1C)),
+            ],
+            &[
+                ("tab_strip", rgb(0x19, 0x17, 0x14)),
+                ("tab_inactive", rgb(0x28, 0x24, 0x1F)),
+                ("tab_hover", rgb(0x32, 0x2D, 0x27)),
+            ],
+        ),
+        built_in(
+            Appearance::Dark,
+            "Green Dark",
+            &[
+                ("bg", rgb(0x1C, 0x26, 0x20)),
+                ("text", rgb(0xC9, 0xD8, 0xCC)),
+                ("muted", rgb(0x93, 0xA6, 0x99)),
+                ("accent", rgb(0x7F, 0xC4, 0xA0)),
+                ("code_bg", rgb(0x16, 0x20, 0x1A)),
+                ("page_surface", rgb(0x21, 0x2C, 0x25)),
+                ("page_shadow", rgb(0x03, 0x05, 0x04)),
+                ("on_accent", rgb(0x0F, 0x1A, 0x14)),
+                ("keyword", rgb(0xC9, 0xA8, 0xE8)),
+                ("string", rgb(0xE0, 0xBD, 0x8F)),
+                ("comment", rgb(0x9D, 0xB0, 0xA2)),
+                ("number", rgb(0x8E, 0xD0, 0xD0)),
+                ("ty", rgb(0xB5, 0xD7, 0x8F)),
+                ("highlight", rgb(0x4E, 0x4F, 0x1E)),
+            ],
+            &[
+                ("tab_strip", rgb(0x14, 0x1C, 0x17)),
+                ("tab_inactive", rgb(0x22, 0x2D, 0x26)),
+                ("tab_hover", rgb(0x2B, 0x37, 0x30)),
+            ],
+        ),
+        built_in(
+            Appearance::Dark,
+            "Night",
+            &[
+                ("bg", rgb(0x12, 0x12, 0x12)),
+                ("text", rgb(0xB8, 0xB8, 0xB8)),
+                ("muted", rgb(0x8C, 0x8C, 0x8C)),
+                ("accent", rgb(0x8F, 0xA9, 0xC8)),
+                ("code_bg", rgb(0x1B, 0x1B, 0x1B)),
+                ("page_surface", rgb(0x17, 0x17, 0x17)),
+                ("page_shadow", rgb(0x00, 0x00, 0x00)),
+                ("on_accent", rgb(0x10, 0x10, 0x10)),
+                ("keyword", rgb(0xBF, 0xA5, 0xD9)),
+                ("string", rgb(0xCD, 0xB0, 0x8F)),
+                ("comment", rgb(0x8E, 0x96, 0x8E)),
+                ("number", rgb(0x8D, 0xBD, 0xB6)),
+                ("ty", rgb(0x9F, 0xC0, 0x97)),
+                ("highlight", rgb(0x40, 0x3A, 0x19)),
+            ],
+            &[
+                ("tab_strip", rgb(0x0A, 0x0A, 0x0A)),
+                ("tab_inactive", rgb(0x1C, 0x1C, 0x1C)),
+                ("tab_hover", rgb(0x24, 0x24, 0x24)),
+            ],
+        ),
         // Mono: a page with no hue in it at all. Nothing here is a colour a reader
         // could name, which is the point -- the page is paper and ink, and the only
         // place a tone is asked to carry meaning is the code panel, where the five
@@ -1453,18 +1680,19 @@ mod tests {
     #[test]
     fn every_built_in_is_a_named_pair_with_an_appearance() {
         let built = built_ins();
-        assert_eq!(built.len(), 6);
+        assert_eq!(built.len(), 15);
         for theme in &built {
             assert_eq!(theme.origin, Origin::BuiltIn);
             assert!(theme.based_on.is_none());
             assert!(theme.skipped.is_empty());
             assert_eq!(theme.palette.dark, theme.appearance.is_dark(), "{}", theme.name);
         }
-        // Three of each, and each appearance's default is the one a slot that names
-        // nothing gets.
+        // Nine light and six dark, and each appearance's default is the one a slot that
+        // names nothing gets.
         for appearance in [Appearance::Light, Appearance::Dark] {
             let of = built.iter().filter(|t| t.appearance == appearance).count();
-            assert_eq!(of, 3, "{} themes", appearance.label());
+            let want = if appearance.is_dark() { 6 } else { 9 };
+            assert_eq!(of, want, "{} themes", appearance.label());
             assert!(built.iter().any(|t| t.name == appearance.default_name()));
         }
     }
@@ -1485,7 +1713,7 @@ bg = "#fff8f0"
 "##,
         );
         let shelf = scratch.shelf();
-        assert_eq!(names(&shelf)[6], "Pale");
+        assert_eq!(names(&shelf)[15], "Pale");
         let pale = found(&shelf, "Pale");
         let default = Palette::of(false);
         assert_eq!(hex(pale.palette.bg), "#fff8f0");
@@ -1707,6 +1935,15 @@ wat = "#ffffff"  # not a key
             vec![
                 "Default Light",
                 "Default Dark",
+                "Sepia",
+                "Yellow",
+                "Green",
+                "Blue",
+                "Gray",
+                "Rose",
+                "Warm Dark",
+                "Green Dark",
+                "Night",
                 "Mono Light",
                 "Mono Dark",
                 "Solarized Light",
@@ -1947,7 +2184,7 @@ accent_note = "no such key"
         assert_eq!(
             lines[0],
             format!(
-                "themes       : 6 built-in, 2 file(s) read, 1 not read, in {}",
+                "themes       : 15 built-in, 2 file(s) read, 1 not read, in {}",
                 scratch.dir.display()
             )
         );
@@ -1972,15 +2209,15 @@ accent_note = "no such key"
 
         // A machine with no themes folder says so without a path.
         let bare = Shelf { themes: built_ins(), ..Shelf::default() };
-        assert_eq!(describe(&bare, [None, None])[0], "themes       : 6 built-in, 0 file(s) read, 0 not read");
+        assert_eq!(describe(&bare, [None, None])[0], "themes       : 15 built-in, 0 file(s) read, 0 not read");
     }
 
     #[test]
-    fn an_empty_folder_is_the_six_built_ins() {
+    fn an_empty_folder_is_the_fifteen_built_ins() {
         let scratch = Scratch::new("empty");
         let shelf = scratch.shelf();
         assert_eq!(shelf.files(), 0);
-        assert_eq!(shelf.built_ins(), 6);
+        assert_eq!(shelf.built_ins(), 15);
         assert!(shelf.dropped.is_empty());
         assert!(shelf.find(Appearance::Light, "mono light").is_some());
         assert!(shelf.find(Appearance::Dark, "mono light").is_none());

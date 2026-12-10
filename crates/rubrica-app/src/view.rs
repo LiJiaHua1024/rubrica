@@ -55,10 +55,11 @@ use windows::Win32::Graphics::DirectWrite::{
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
-    CLIP_DEFAULT_PRECIS, ClientToScreen, CreateFontW, CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_QUALITY,
-    DeleteObject, EnumDisplayMonitors, FillRect, GetMonitorInfoW, HBRUSH, HDC, HFONT, HGDIOBJ, HMONITOR,
-    InvalidateRect, MONITORINFO, OUT_DEFAULT_PRECIS, ScreenToClient, SetBkColor, SetTextColor,
-    UpdateWindow, ValidateRect,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CLIP_DEFAULT_PRECIS, ClientToScreen, CreateDIBSection,
+    CreateFontW, CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_QUALITY, DIB_RGB_COLORS,
+    DeleteObject, EnumDisplayMonitors, FillRect, GetMonitorInfoW, HBITMAP, HBRUSH, HDC, HFONT,
+    HGDIOBJ, HMONITOR, InvalidateRect, MONITORINFO, OUT_DEFAULT_PRECIS, ScreenToClient,
+    SetBkColor, SetTextColor, UpdateWindow, ValidateRect,
 };
 use windows::Win32::System::Com::{
     CoInitializeEx, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, COINIT_MULTITHREADED,
@@ -90,9 +91,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW,
     GWLP_USERDATA, GetCaretBlinkTime, GetClientRect, GetCursorPos, GetSystemMetrics, GetWindowLongPtrW, GetMessageW, GetWindowPlacement,
     HCURSOR, HMENU, HWND_TOP, HTCLIENT, HTCAPTION, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTLEFT, HTRIGHT,
-    HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDC_HAND, IsIconic, IsZoomed, KillTimer, LoadCursorW, MF_CHECKED,
-    MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage,
-    RegisterClassExW, SetCursor, SetForegroundWindow, SetWindowTextW, SM_CXPADDEDBORDER, SM_CXSIZEFRAME,
+    HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDC_HAND, IsIconic, IsZoomed, KillTimer, LoadCursorW, MENUITEMINFOW, MF_CHECKED,
+    MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MIIM_BITMAP, MSG, PostMessageW, PostQuitMessage,
+    RegisterClassExW, SetCursor, SetForegroundWindow, SetMenuItemInfoW, SetWindowTextW, SM_CXPADDEDBORDER, SM_CXSIZEFRAME,
     SW_MAXIMIZE, SW_MINIMIZE, SW_SHOWNORMAL, SetTimer,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, SW_SHOWMAXIMIZED, SW_RESTORE, TPM_RETURNCMD,
     SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, TPM_RIGHTBUTTON, TrackPopupMenuEx, PeekMessageW, PM_REMOVE, TranslateMessage, WM_CONTEXTMENU, WM_NULL, WNDCLASSEXW,
@@ -3378,11 +3379,25 @@ enum Command {
     License,
 }
 
+/// A small paper-and-ink swatch painted beside a theme entry in the popup menu.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Swatch {
+    bg: Rgb,
+    text: Rgb,
+    accent: Rgb,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct ThemeMenuEntry {
+    name: String,
+    swatch: Swatch,
+}
+
 /// One row of that menu.
 #[derive(Clone, Debug, PartialEq)]
 enum MenuRow {
     Gap,
-    Row { cmd: Command, label: String, enabled: bool, checked: bool },
+    Row { cmd: Command, label: String, enabled: bool, checked: bool, swatch: Option<Swatch> },
     /// A list of rows one level down. Only ever built when it has something in it: a
     /// group that opens onto an empty rectangle is a menu teaching the reader that
     /// nothing here is worth their click, which is worse than not offering the group.
@@ -3391,12 +3406,17 @@ enum MenuRow {
 
 /// A row the reader may or may not be able to ask for.
 fn row(cmd: Command, label: impl Into<String>, enabled: bool) -> MenuRow {
-    MenuRow::Row { cmd, label: label.into(), enabled, checked: false }
+    MenuRow::Row { cmd, label: label.into(), enabled, checked: false, swatch: None }
 }
 
 /// A row that names which of a group is the one in use.
 fn check(cmd: Command, label: impl Into<String>, on: bool) -> MenuRow {
-    MenuRow::Row { cmd, label: label.into(), enabled: true, checked: on }
+    MenuRow::Row { cmd, label: label.into(), enabled: true, checked: on, swatch: None }
+}
+
+/// A checked-or-unchecked row paired with a colour swatch preview.
+fn check_swatch(cmd: Command, label: impl Into<String>, on: bool, swatch: Swatch) -> MenuRow {
+    MenuRow::Row { cmd, label: label.into(), enabled: true, checked: on, swatch: Some(swatch) }
 }
 
 /// The action a command performs, with whatever it names set aside.
@@ -3617,9 +3637,9 @@ struct MenuState {
 /// why a slot's own name is not the one being drawn with.
 #[derive(Default)]
 struct ThemeMenu {
-    /// The names on offer, light first, each in the order the shelf holds them: the
+    /// The themes on offer, light first, each in the order the shelf holds them: the
     /// built-ins and then the reader's own files, by name.
-    names: [Vec<String>; 2],
+    entries: [Vec<ThemeMenuEntry>; 2],
     /// The name in use for each appearance. A slot that failed is not one of these:
     /// what is in use is the default it fell back to, and the fault stands beside it as
     /// a row of its own.
@@ -3730,11 +3750,12 @@ fn menu_items(s: &MenuState) -> Vec<MenuRow> {    // A tab in a menu string star
                 false,
             ));
         }
-        for name in &s.themes.names[slot] {
-            items.push(check(
-                Command::ColorTheme(slot == 1, name.clone()),
-                name.clone(),
-                *name == s.themes.current[slot],
+        for entry in &s.themes.entries[slot] {
+            items.push(check_swatch(
+                Command::ColorTheme(slot == 1, entry.name.clone()),
+                i18n::theme_display_name(s.lang, &entry.name),
+                entry.name == s.themes.current[slot],
+                entry.swatch,
             ));
         }
         items
@@ -3900,18 +3921,134 @@ fn menu_items(s: &MenuState) -> Vec<MenuRow> {    // A tab in a menu string star
 /// cleaned up by hand. A group that cannot be created is skipped rather than opened empty,
 /// and one that cannot be attached is destroyed at once, since it has no parent to do that
 /// for it.
+/// Paint a rounded colour swatch in top-down 32-bit premultiplied BGRA.
+///
+/// Unchecked entries show a small accent dot in the bottom-right corner; the active
+/// entry draws a crisp checkmark in the theme's own text ink so its selection remains
+/// unmistakable in both light and dark Win32 themed menus.
+fn render_swatch_pbgra(swatch: Swatch, checked: bool, size: usize) -> Vec<u8> {
+    let mix = |a: Rgb, b: Rgb, t: f32| Rgb {
+        r: a.r + (b.r - a.r) * t,
+        g: a.g + (b.g - a.g) * t,
+        b: a.b + (b.b - a.b) * t,
+    };
+    let rounded_box_sdf = |px: f32, py: f32, c: f32, half: f32, r: f32| -> f32 {
+        let dx = (px - c).abs() - (half - r);
+        let dy = (py - c).abs() - (half - r);
+        dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - r
+    };
+    let seg_dist = |px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32| -> f32 {
+        let vx = bx - ax;
+        let vy = by - ay;
+        let len2 = vx * vx + vy * vy;
+        let t = if len2 > 0.0 {
+            (((px - ax) * vx + (py - ay) * vy) / len2).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        (px - (ax + t * vx)).hypot(py - (ay + t * vy))
+    };
+
+    let s = size as f32;
+    let c = s * 0.5;
+    let half = c - (s / 16.0).max(1.0);
+    let r = (s * 0.22).clamp(2.0, 7.0);
+    let bw = (s / 14.0).max(1.0);
+    let border = mix(swatch.bg, swatch.text, if checked { 0.55 } else { 0.38 });
+
+    let dot_cx = c + half * 0.36;
+    let dot_cy = c + half * 0.36;
+    let dot_r = (s * 0.14).max(1.8);
+
+    let p0 = (c - half * 0.42, c + half * 0.02);
+    let p1 = (c - half * 0.10, c + half * 0.34);
+    let p2 = (c + half * 0.44, c - half * 0.30);
+    let stroke_half = (s * 0.075).max(1.05);
+
+    let mut out = vec![0u8; size * size * 4];
+    for y in 0..size {
+        let py = y as f32 + 0.5;
+        for x in 0..size {
+            let px = x as f32 + 0.5;
+            let sd = rounded_box_sdf(px, py, c, half, r);
+            let outer_a = (0.5 - sd).clamp(0.0, 1.0);
+            if outer_a <= 0.0 {
+                continue;
+            }
+            let inner_a = (0.5 - (sd + bw)).clamp(0.0, 1.0);
+
+            let mut fill = swatch.bg;
+            if checked {
+                let d = seg_dist(px, py, p0.0, p0.1, p1.0, p1.1)
+                    .min(seg_dist(px, py, p1.0, p1.1, p2.0, p2.1))
+                    - stroke_half;
+                let check_a = (0.5 - d).clamp(0.0, 1.0);
+                fill = mix(fill, swatch.text, check_a);
+            } else {
+                let d = (px - dot_cx).hypot(py - dot_cy) - dot_r;
+                let dot_a = (0.5 - d).clamp(0.0, 1.0);
+                fill = mix(fill, swatch.accent, dot_a);
+            }
+
+            let rgb = mix(border, fill, inner_a);
+            let a = (outer_a.clamp(0.0, 1.0) * 255.0).round() as u8;
+            let af = f32::from(a);
+            let b = ((rgb.b.clamp(0.0, 1.0) * af).round() as u8).min(a);
+            let g = ((rgb.g.clamp(0.0, 1.0) * af).round() as u8).min(a);
+            let r_ch = ((rgb.r.clamp(0.0, 1.0) * af).round() as u8).min(a);
+
+            let i = (y * size + x) * 4;
+            out[i] = b;
+            out[i + 1] = g;
+            out[i + 2] = r_ch;
+            out[i + 3] = a;
+        }
+    }
+    out
+}
+
+/// Create a DPI-scaled top-down 32bpp DIBSection for a menu colour swatch.
+fn create_swatch_bitmap(swatch: Swatch, checked: bool, dpi: u32) -> Option<HBITMAP> {
+    let size = ((16 * dpi.max(96) + 48) / 96).clamp(14, 32) as i32;
+    let pixels = render_swatch_pbgra(swatch, checked, size as usize);
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: size,
+            biHeight: -size,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut bits = std::ptr::null_mut();
+    let bmp = unsafe { CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) }.ok()?;
+    if bits.is_null() {
+        unsafe { let _ = DeleteObject(HGDIOBJ(bmp.0)); }
+        return None;
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(pixels.as_ptr(), bits.cast::<u8>(), pixels.len());
+    }
+    Some(bmp)
+}
+
 fn append_rows(
     menu: &HMENU,
     rows: &[MenuRow],
     next: &mut usize,
     cmds: &mut HashMap<usize, Command>,
+    dpi: u32,
+    bitmaps: &mut Vec<HBITMAP>,
 ) {
     for item in rows {
         match item {
             MenuRow::Gap => {
                 let _ = unsafe { AppendMenuW(*menu, MF_SEPARATOR, 0, PCWSTR::null()) };
             }
-            MenuRow::Row { cmd, label, enabled, checked } => {
+            MenuRow::Row { cmd, label, enabled, checked, swatch } => {
                 let text = utf16(label);
                 let mut flags = MF_STRING;
                 if !enabled {
@@ -3924,11 +4061,24 @@ fn append_rows(
                 *next += 1;
                 if unsafe { AppendMenuW(*menu, flags, id, PCWSTR(text.as_ptr())) }.is_ok() {
                     cmds.insert(id, cmd.clone());
+                    if let Some(bmp) = swatch.and_then(|s| create_swatch_bitmap(s, *checked, dpi)) {
+                        let mii = MENUITEMINFOW {
+                            cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
+                            fMask: MIIM_BITMAP,
+                            hbmpItem: bmp,
+                            ..Default::default()
+                        };
+                        if unsafe { SetMenuItemInfoW(*menu, id as u32, false, &mii) }.is_ok() {
+                            bitmaps.push(bmp);
+                        } else {
+                            unsafe { let _ = DeleteObject(HGDIOBJ(bmp.0)); }
+                        }
+                    }
                 }
             }
             MenuRow::Sub { label, items } => {
                 let Ok(sub) = (unsafe { CreatePopupMenu() }) else { continue };
-                append_rows(&sub, items, next, cmds);
+                append_rows(&sub, items, next, cmds, dpi, bitmaps);
                 let text = utf16(label);
                 // The item's number is the submenu's own handle for a `MF_POPUP` row,
                 // which is how Windows finds it again -- and why no id is recorded here.
@@ -8119,14 +8269,19 @@ impl View {
             Ok(m) => m,
             Err(_) => return,
         };
+        let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
         let mut table: HashMap<usize, Command> = HashMap::new();
+        let mut bitmaps: Vec<HBITMAP> = Vec::new();
         let mut next = 1usize;
-        append_rows(&menu, rows, &mut next, &mut table);
+        append_rows(&menu, rows, &mut next, &mut table, dpi, &mut bitmaps);
         let _ = unsafe { SetForegroundWindow(hwnd) };
         let picked = unsafe {
             TrackPopupMenuEx(menu, (TPM_RETURNCMD | TPM_RIGHTBUTTON).0, x, y, hwnd, None)
         };
         let _ = unsafe { DestroyMenu(menu) };
+        for bmp in bitmaps {
+            unsafe { let _ = DeleteObject(HGDIOBJ(bmp.0)); }
+        }
         if let Some(cmd) = table.remove(&(picked.0.max(0) as usize)) {
             self.apply_command(cmd, hwnd);
         }
@@ -8615,7 +8770,14 @@ impl View {
     fn theme_menu(&self) -> ThemeMenu {
         let mut menu = ThemeMenu::default();
         for theme in &self.themes.themes {
-            menu.names[usize::from(theme.appearance.is_dark())].push(theme.name.clone());
+            menu.entries[usize::from(theme.appearance.is_dark())].push(ThemeMenuEntry {
+                name: theme.name.clone(),
+                swatch: Swatch {
+                    bg: theme.palette.bg,
+                    text: theme.palette.text,
+                    accent: theme.palette.accent,
+                },
+            });
         }
         for (slot, dark) in [false, true].into_iter().enumerate() {
             let appearance = crate::themes::Appearance::of_dark(dark);
@@ -20616,8 +20778,19 @@ mod tests {
         // theme on each appearance's shelf.
         furnished.profiles = vec!["Default".to_string(), "Book".to_string()];
         furnished.profile = "Default".to_string();
+        let light_pal = Palette::of(false);
+        let dark_pal = Palette::of(true);
         furnished.themes = ThemeMenu {
-            names: [vec!["Default Light".to_string()], vec!["Default Dark".to_string()]],
+            entries: [
+                vec![ThemeMenuEntry {
+                    name: "Default Light".to_string(),
+                    swatch: Swatch { bg: light_pal.bg, text: light_pal.text, accent: light_pal.accent },
+                }],
+                vec![ThemeMenuEntry {
+                    name: "Default Dark".to_string(),
+                    swatch: Swatch { bg: dark_pal.bg, text: dark_pal.text, accent: dark_pal.accent },
+                }],
+            ],
             current: ["Default Light".to_string(), "Default Dark".to_string()],
             fault: [None, None],
         };
@@ -23383,5 +23556,114 @@ mod layout_tests {
             .apply(&mut off);
         assert!(!off.narrow_ragged);
         assert!(!off.layout_is_the_design(), "the switch is not part of what a report names");
+    }
+
+    #[test]
+    fn theme_menu_uses_localized_labels_and_swatches() {
+        let light_pal = Palette::of(false);
+        let green = crate::themes::built_ins()
+            .into_iter()
+            .find(|t| t.name == "Green")
+            .expect("Green built-in");
+        let dark_pal = Palette::of(true);
+
+        let state = MenuState {
+            lang: Language::ZhCn,
+            themes: ThemeMenu {
+                entries: [
+                    vec![
+                        ThemeMenuEntry {
+                            name: "Default Light".to_string(),
+                            swatch: Swatch { bg: light_pal.bg, text: light_pal.text, accent: light_pal.accent },
+                        },
+                        ThemeMenuEntry {
+                            name: "Green".to_string(),
+                            swatch: Swatch { bg: green.palette.bg, text: green.palette.text, accent: green.palette.accent },
+                        },
+                    ],
+                    vec![ThemeMenuEntry {
+                        name: "Default Dark".to_string(),
+                        swatch: Swatch { bg: dark_pal.bg, text: dark_pal.text, accent: dark_pal.accent },
+                    }],
+                ],
+                current: ["Green".to_string(), "Default Dark".to_string()],
+                fault: [None, None],
+            },
+            ..Default::default()
+        };
+
+        fn find_rows<'a>(rows: &'a [MenuRow], out: &mut Vec<&'a MenuRow>) {
+            for r in rows {
+                match r {
+                    MenuRow::Row { .. } => out.push(r),
+                    MenuRow::Sub { items, .. } => find_rows(items, out),
+                    MenuRow::Gap => {}
+                }
+            }
+        }
+
+        let rows = menu_items(&state);
+        let mut flat = Vec::new();
+        find_rows(&rows, &mut flat);
+
+        let green_row = flat.iter().find_map(|r| match r {
+            MenuRow::Row { cmd: Command::ColorTheme(false, name), label, checked, swatch, .. }
+                if name == "Green" =>
+            {
+                Some((label.as_str(), *checked, *swatch))
+            }
+            _ => None,
+        });
+        let (label, checked, swatch) = green_row.expect("Green menu row");
+        assert_eq!(label, "浅绿");
+        assert!(checked);
+        assert_eq!(
+            swatch,
+            Some(Swatch {
+                bg: green.palette.bg,
+                text: green.palette.text,
+                accent: green.palette.accent,
+            })
+        );
+    }
+
+    #[test]
+    fn swatch_bitmap_paints_paper_border_accent_and_check() {
+        let swatch = Swatch {
+            bg: Rgb { r: 0.80, g: 0.90, b: 0.81 },
+            text: Rgb { r: 0.12, g: 0.17, b: 0.13 },
+            accent: Rgb { r: 0.11, g: 0.33, b: 0.53 },
+        };
+        let size = 16usize;
+        let unchecked = render_swatch_pbgra(swatch, false, size);
+        let checked = render_swatch_pbgra(swatch, true, size);
+        assert_eq!(unchecked.len(), size * size * 4);
+        assert_eq!(checked.len(), size * size * 4);
+
+        // Premultiplied BGRA invariant: B, G, R <= A on every pixel, and (0,0) corner is transparent.
+        for buf in [&unchecked, &checked] {
+            assert_eq!(buf[3], 0, "top-left corner should be transparent");
+            for px in buf.chunks_exact(4) {
+                assert!(px[0] <= px[3] && px[1] <= px[3] && px[2] <= px[3], "invalid premultiplied pixel {px:?}");
+            }
+        }
+
+        let pixel = |buf: &[u8], x: usize, y: usize| -> [u8; 4] {
+            let i = (y * size + x) * 4;
+            [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+        };
+
+        // Top-left interior pixel (4, 4) is paper bg (opaque, greenish).
+        let bg_px = pixel(&unchecked, 4, 4);
+        assert_eq!(bg_px[3], 255);
+        assert!(bg_px[1] > bg_px[0] && bg_px[1] > bg_px[2]);
+
+        // Unchecked bottom-right dot near (10, 10) shifts toward accent (blue > red).
+        let dot_px = pixel(&unchecked, 10, 10);
+        assert!(dot_px[0] > dot_px[2], "expected accent dot near bottom-right, got {dot_px:?}");
+
+        // Checked pixel at vertex (7, 10) shifts toward dark text ink (much darker than bg).
+        let chk_px = pixel(&checked, 7, 10);
+        assert!(chk_px[1] < bg_px[1] / 2, "expected checkmark stroke at vertex, got {chk_px:?} vs bg {bg_px:?}");
     }
 }

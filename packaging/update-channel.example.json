@@ -1,5 +1,5 @@
 {
-  "version": "0.12.0",
+  "version": "0.13.0",
   "channel": "stable",
   "notes": [
     "Shipped beside the program so that Check for updates has something to read.",

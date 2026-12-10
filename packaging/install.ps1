@@ -33,7 +33,7 @@
     powershell -ExecutionPolicy Bypass -File install.ps1
 
 .EXAMPLE
-    powershell -ExecutionPolicy Bypass -File install.ps1 -Zip .\rubrica-v0.12.0-win-x64.zip
+    powershell -ExecutionPolicy Bypass -File install.ps1 -Zip .\rubrica-v0.13.0-win-x64.zip
 #>
 [CmdletBinding()]
 param(
